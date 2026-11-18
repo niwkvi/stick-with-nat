@@ -1,0 +1,39 @@
+[project]
+name = "stickers-bot"
+version = "0.1.0"
+description = "Sticker Studio — Telegram bot that turns photos, GIFs and videos into sticker packs"
+readme = "README.md"
+authors = [
+    { name = "niwkvi", email = "niwkvi@gmail.com" }
+]
+requires-python = ">=3.11"
+dependencies = [
+    "aiogram>=3.32.0",
+    "aiosqlite>=0.22.1",
+    "emoji>=2.16.0",
+    "imageio-ffmpeg>=0.8.1",
+    "pillow>=13.0.0",
+    "python-dotenv>=1.2.4",
+]
+
+[project.scripts]
+stickers-bot = "stickers_bot:main"
+
+[build-system]
+requires = ["uv_build>=0.12.17,<0.13.0"]
+build-backend = "uv_build"
+
+[dependency-groups]
+dev = ["pytest>=8"]
+
+[tool.ruff]
+line-length = 110
+target-version = "py311"
+
+[tool.ruff.lint]
+select = ["F", "E", "W", "B", "I", "UP", "SIM", "RET", "ASYNC", "RUF"]
+# user-facing texts intentionally use typographic dashes and symbols
+ignore = ["RUF001", "RUF002", "RUF003"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
