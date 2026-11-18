@@ -19,7 +19,7 @@ A Telegram bot that turns photos, GIFs and videos into stickers and manages stic
 
 The finished sticker arrives as a reply to the photo it came from.
 
-**Adding mode.** Every pack has a shape for new stickers (square by default). *Add stickers* on a pack's card lets you send photos and videos one after another: each opens in the pack's shape, and only the emoji is asked, every time. The look can still be changed for a single sticker, or the photo skipped.
+**Adding mode.** Every pack has a shape for new stickers (square by default). *add stickers* on a pack's card lets you send photos and videos one after another: each opens in the pack's shape, and only the emoji is asked, every time. The look can still be changed for a single sticker, or the photo skipped.
 
 **Packs.** A new pack only asks for a title. Its link is the title plus five random characters, e.g. `tay_k3x9q_by_<bot>`; cyrillic titles are transliterated (`котокот` → `kotokot_…`). Packs can be renamed, reordered, given any picture as a cover (or the first sticker again), and deleted. Telegram can't change a link, so **new link** moves the stickers to a pack whose link comes from the current title and deletes the old one, unless some sticker couldn't be copied. **Make all square** converts every non-square sticker in place, by cropping or padding, then sends the changed ones back. `/packs` shows 8 packs per page.
 
