@@ -15,6 +15,7 @@ from stickers_bot.media import (
     FFMPEG,
     ConversionError,
     EditOptions,
+    animated_source,
     aspect_label,
     compute_layout,
     render_static,
@@ -117,7 +118,73 @@ def test_video_sticker_keeps_transparency_on_re_render(tmp_path) -> None:
 
 @pytest.mark.parametrize(
     ("title", "slug"),
-    [("tay", "tay"), ("My Cats!", "my_cats"), ("2024 memes", "pack_2024_memes"), ("кошки", ""), ("", "")],
+    [
+        ("tay", "tay"),
+        ("My Cats!", "my_cats"),
+        ("2024 memes", "pack_2024_memes"),
+        ("врум врум", "vrum_vrum"),
+        ("котокот", "kotokot"),
+        ("Щука и ёж", "shchuka_i_ezh"),
+        ("подъезд", "podezd"),
+        ("🐱🐱", ""),
+        ("", ""),
+    ],
 )
 def test_slugify(title: str, slug: str) -> None:
     assert slugify(title) == slug
+
+
+@pytest.mark.parametrize("shape", SHAPES)
+def test_semi_transparent_pixels_keep_their_alpha(shape: str) -> None:
+    buf = io.BytesIO()
+    Image.new("RGBA", (600, 600), (200, 50, 50, 128)).save(buf, "PNG")
+    result = render_static(buf.getvalue(), EditOptions(shape=shape))
+    assert Image.open(io.BytesIO(result.data)).getpixel((256, 256))[3] == 128
+
+
+def test_video_keeps_its_own_transparency(tmp_path) -> None:
+    src = tmp_path / "half.webm"
+    left_clear = "color=red:s=512x512:d=2,format=rgba,geq=r='255':g='0':b='0':a='if(lt(X,256),0,255)'"
+    lavfi = ["-f", "lavfi", "-i", left_clear, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p", "-t", "2"]
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", *lavfi, str(src)], check=True)
+
+    result = asyncio.run(render_video(src.read_bytes(), EditOptions(shape="crop")))
+    out, frame = tmp_path / "out.webm", tmp_path / "frame.png"
+    out.write_bytes(result.data)
+    decode = [FFMPEG, "-y", "-loglevel", "error", "-c:v", "libvpx-vp9", "-i", str(out), "-frames:v", "1"]
+    subprocess.run([*decode, str(frame)], check=True)
+    rgba = Image.open(frame).convert("RGBA")
+    assert rgba.getpixel((100, 256))[3] == 0 and rgba.getpixel((400, 256))[3] == 255
+
+
+def test_heic_photos_open() -> None:
+    buf = io.BytesIO()
+    Image.new("RGB", (800, 600), (10, 120, 200)).save(buf, "HEIF")
+    assert render_static(buf.getvalue(), EditOptions()).source_size == (800, 600)
+
+
+def test_animated_images_are_recognised() -> None:
+    frames = [Image.new("RGBA", (200, 200), c) for c in ((255, 0, 0, 255), (0, 0, 255, 128))]
+    webp = io.BytesIO()
+    frames[0].save(webp, "WEBP", save_all=True, append_images=frames[1:], duration=150, loop=0)
+    apng = animated_source(webp.getvalue())
+    assert apng and Image.open(io.BytesIO(apng)).n_frames == 2  # repacked for any ffmpeg
+
+    still = io.BytesIO()
+    frames[0].save(still, "PNG")
+    assert animated_source(still.getvalue()) is None
+
+    huge = io.BytesIO()
+    big = [Image.new("RGB", (4000, 4000), c) for c in ((0, 0, 0), (255, 255, 255), (9, 9, 9), (99, 99, 99))]
+    big[0].save(huge, "GIF", save_all=True, append_images=big[1:])
+    with pytest.raises(ConversionError, match="too long or too large"):
+        animated_source(huge.getvalue())
+
+
+def test_draft_numbers_do_not_start_over_after_a_restart() -> None:
+    import importlib
+
+    from stickers_bot import drafts
+
+    reloaded = importlib.reload(drafts)  # what a restart does to the module
+    assert reloaded.Draft().id > 1_700_000_000_000  # starts from the clock, not from 1

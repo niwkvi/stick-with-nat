@@ -6,10 +6,10 @@ A Telegram bot that turns photos, GIFs and videos into stickers and manages stic
 
 | You send | You get |
 | --- | --- |
-| Photo or image file | Still sticker (WEBP, 512 px) |
-| GIF, video or round video | Video sticker (WEBM VP9, up to 3 s and 256 KB, 30 fps, transparency kept) |
-| One of your stickers | Its size and whether it's square, plus: move, emoji, keywords, make square or edit in the studio, replace, delete |
-| Someone else's sticker | Copy it as is, edit it first, or add its whole pack |
+| Photo or image file (HEIC too) | Still sticker (WEBP, 512 px) |
+| GIF, video, round video or animated image file | Video sticker (WEBM VP9, up to 3 s and 256 KB, 30 fps, transparency kept) |
+| One of your stickers | Its size and whether it's square, plus: move, emoji, keywords, make square or change its look, replace, download as a file, delete |
+| Someone else's sticker | Copy it as is, edit it first, download it, or add its whole pack |
 
 **Making a sticker** takes three numbered steps; the third is skipped when the pack is already known.
 
@@ -17,7 +17,11 @@ A Telegram bot that turns photos, GIFs and videos into stickers and manages stic
 2. **Emoji.** Twelve quick picks, or any emoji typed in, up to 20.
 3. **Pack.** An existing pack or a new one.
 
-**Packs.** A new pack only asks for a title. Its link is the title plus five random characters, e.g. `tay_k3x9q_by_<bot>`. Packs can be renamed, reordered, given any picture as a cover (or the first sticker again), and deleted. **Make all square** converts every non-square sticker in place, by cropping or padding, then sends the changed ones back. `/packs` shows 8 packs per page.
+The finished sticker arrives as a reply to the photo it came from.
+
+**Adding mode.** Every pack has a shape for new stickers (square by default). *Add stickers* on a pack's card lets you send photos and videos one after another: each opens in the pack's shape, and only the emoji is asked, every time. The look can still be changed for a single sticker, or the photo skipped.
+
+**Packs.** A new pack only asks for a title. Its link is the title plus five random characters, e.g. `tay_k3x9q_by_<bot>`; cyrillic titles are transliterated (`котокот` → `kotokot_…`). Packs can be renamed, reordered, given any picture as a cover (or the first sticker again), and deleted. Telegram can't change a link, so **new link** moves the stickers to a pack whose link comes from the current title and deletes the old one, unless some sticker couldn't be copied. **Make all square** converts every non-square sticker in place, by cropping or padding, then sends the changed ones back. `/packs` shows 8 packs per page.
 
 **Packs made elsewhere.** Telegram doesn't let bots list a user's packs, and a bot may only edit packs it created. So `/packs` has two tabs:
 

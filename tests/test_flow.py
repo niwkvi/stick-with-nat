@@ -14,12 +14,13 @@ import pytest
 from aiogram import Bot, Dispatcher
 from aiogram.client.default import DefaultBotProperties
 from aiogram.client.session.base import BaseSession
-from aiogram.exceptions import TelegramBadRequest
+from aiogram.exceptions import TelegramBadRequest, TelegramNetworkError
 from aiogram.methods import TelegramMethod
 from aiogram.types import (
     BufferedInputFile,
     CallbackQuery,
     Chat,
+    Document,
     File,
     InaccessibleMessage,
     InputSticker,
@@ -29,10 +30,11 @@ from aiogram.types import (
     StickerSet,
     Update,
     User,
+    Voice,
 )
 from PIL import Image
 
-from stickers_bot import build_dispatcher
+from stickers_bot import build_dispatcher, service
 from stickers_bot.db import Database
 from stickers_bot.drafts import DraftStore
 from stickers_bot.media import ConversionError
@@ -47,8 +49,16 @@ class FakeTelegram(BaseSession):
     def __init__(self) -> None:
         super().__init__()
         self.calls: list[TelegramMethod] = []
+        self.results: list[object] = []
         self.sets: dict[str, StickerSet] = {}
         self.refuse_file_id_reuse = False  # some stickers can't be reused by file_id
+        self.full_sets: set[str] = set()  # sets that already hold 120 stickers
+        self.refuse_replace = False
+        self.refuse_adds = False  # every AddStickerToSet fails
+        self.drops_left = 0  # the next AddStickerToSet calls fail with a dropped connection
+        self.network_down = False
+        self.hold_uploads: asyncio.Event | None = None  # set to delay AddStickerToSet until released
+        self.upload_started = asyncio.Event()  # fires when a held upload reaches Telegram
 
     def sticker(self, fmt: str, emoji: str, set_name: str, height: int = 512, width: int = 512) -> Sticker:
         n = next(ids)
@@ -70,6 +80,13 @@ class FakeTelegram(BaseSession):
 
     async def make_request(self, bot, method, timeout=None):  # noqa: ASYNC109 - aiogram signature
         self.calls.append(method)
+        self.results.append(None)
+        index = len(self.calls) - 1
+        result = await self._answer(bot, method)
+        self.results[index] = result
+        return result
+
+    async def _answer(self, bot, method):
         match type(method).__name__:
             case "GetMe":
                 return BOT_USER
@@ -82,14 +99,36 @@ class FakeTelegram(BaseSession):
                 self.sets[method.name] = StickerSet(
                     name=method.name, title=method.title, sticker_type="regular", stickers=[first]
                 )
+            case "AddStickerToSet" if self.hold_uploads and not self.hold_uploads.is_set():
+                self.upload_started.set()
+                await self.hold_uploads.wait()
+                return await self._answer(bot, method)
+            case "AddStickerToSet" if self.network_down or self.drops_left:
+                self.drops_left = max(0, self.drops_left - 1)
+                raise TelegramNetworkError(
+                    method=method, message="ServerDisconnectedError: Server disconnected"
+                )
+            case "AddStickerToSet" if self.refuse_adds:
+                raise TelegramBadRequest(method=method, message="Bad Request: STICKER_FILE_INVALID")
+            case "AddStickerToSet" if method.name in self.full_sets:
+                raise TelegramBadRequest(method=method, message="Bad Request: STICKERS_TOO_MUCH")
             case "AddStickerToSet" if self.refuse_file_id_reuse and isinstance(method.sticker.sticker, str):
                 raise TelegramBadRequest(method=method, message="Bad Request: STICKER_FILE_INVALID")
             case "AddStickerToSet":
                 self.sets[method.name].stickers.append(self.from_upload(method.sticker, method.name))
+            case "ReplaceStickerInSet" if self.refuse_replace:
+                raise TelegramBadRequest(method=method, message="Bad Request: STICKER_FILE_INVALID")
             case "ReplaceStickerInSet":
                 stickers = self.sets[method.name].stickers
                 i = next(i for i, x in enumerate(stickers) if x.file_id == method.old_sticker)
                 stickers[i] = self.from_upload(method.sticker, method.name)
+            case "SetStickerSetThumbnail" if method.format == "static" and any(
+                st.is_video for st in self.sets[method.name].stickers
+            ):
+                # like Telegram: a cover's format must match the pack's stickers
+                raise TelegramBadRequest(method=method, message="Bad Request: STICKER_THUMBNAIL_INVALID")
+            case "DeleteStickerSet":
+                self.sets.pop(method.name, None)
             case "SetStickerPositionInSet":
                 for st in self.sets.values():
                     for i, x in enumerate(st.stickers):
@@ -159,11 +198,43 @@ def message(user: User, chat_type: str = "private", **kw) -> Update:
     return Update(update_id=next(ids), message=msg)
 
 
-def callback(user: User, data: str) -> Update:
+def callback(user: User, data: str, message_id: int | None = None) -> Update:
     chat = Chat(id=user.id, type="private")
-    msg = Message(message_id=next(ids), date=datetime.now(), chat=chat, from_user=BOT_USER, text="panel")
+    msg_id = message_id or next(ids)
+    msg = Message(message_id=msg_id, date=datetime.now(), chat=chat, from_user=BOT_USER, text="panel")
     query = CallbackQuery(id=str(next(ids)), from_user=user, chat_instance="ci", message=msg, data=data)
     return Update(update_id=next(ids), callback_query=query)
+
+
+def plain(label: str) -> str:
+    """A button's words without icon or capitals: "➡️ Next" -> "next"; emoji-only buttons stay as they are."""
+    words = re.sub(r"^[^\w«‹›»]+", "", label).lower()
+    return words or label
+
+
+def button(h: Harness, user: User, *texts: str) -> Callable[[], Update]:
+    """The latest button with one of these texts that the bot sent to this user, ready to tap later.
+
+    The tap targets the very message that carried the button. A selected option ("✓ circle")
+    matches its plain text too.
+    """
+    wanted = {plain(t) for t in texts}
+    for call, result in zip(reversed(h.tg.calls), reversed(h.tg.results), strict=True):
+        if getattr(call, "chat_id", None) != user.id:
+            continue
+        markup = getattr(call, "reply_markup", None)
+        for row in getattr(markup, "inline_keyboard", None) or []:
+            for b in row:
+                if plain(b.text) in wanted and b.callback_data:
+                    data = b.callback_data
+                    message_id = getattr(call, "message_id", None) or getattr(result, "message_id", None)
+                    return lambda: callback(user, data, message_id)
+    raise AssertionError(f"no button {texts} was sent to this user")
+
+
+def confirm(h: Harness, user: User) -> Update:
+    """The studio's confirm button: "next", or "replace sticker" for a replacement."""
+    return button(h, user, "next", "replace sticker")()
 
 
 def photo() -> list[PhotoSize]:
@@ -177,21 +248,22 @@ def test_create_pack_add_and_edit_stickers(h: Harness) -> None:
         await h.feed(message(user, photo=photo()))
         draft = h.drafts.get(user.id)
         assert draft and draft.result and (draft.result.width, draft.result.height) == (512, 512)
-        await h.feed(callback(user, "e:shape:circle"))
+        await h.feed(button(h, user, "circle")())
         assert draft.opts.shape == "circle"
 
-        await h.feed(callback(user, "e:done:"))  # step 2: emoji
-        await h.feed(callback(user, "em:😎"))  # no packs yet: asks for a title
+        await h.feed(confirm(h, user))  # step 2: emoji
+        await h.feed(button(h, user, "😎")())  # no packs yet: asks for a title
         await h.feed(message(user, text="My Cats"))  # the link is generated, no extra step
         create = h.tg.last("CreateNewStickerSet")
         assert create.name.endswith(f"_by_{BOT_USER.username}") and create.title == "My Cats"
         assert create.stickers[0].format == "static" and create.stickers[0].emoji_list == ["😎"]
         pack = (await h.db.list_packs(user.id))[0]
 
-        await h.feed(callback(user, f"pk:add:{pack.id}"))
+        await h.feed(callback(user, f"pk:add:{pack.id}"))  # adding mode: straight to the emoji
         await h.feed(message(user, photo=photo()))
-        await h.feed(callback(user, "e:shape:circle"))
-        await h.feed(callback(user, "e:done:"))
+        await h.feed(button(h, user, "change look")())  # restyle just this one
+        await h.feed(button(h, user, "circle")())
+        await h.feed(confirm(h, user))
         await h.feed(message(user, text="🔥🐱 yay"))
         assert h.tg.last("AddStickerToSet").sticker.emoji_list == ["🔥", "🐱"]
 
@@ -221,10 +293,10 @@ def test_make_square_replaces_in_place(h: Harness) -> None:
         wide = stickers[0]
 
         await h.feed(message(user, sticker=wide))
-        assert "not square (≈3:2)" in h.tg.last("SendMessage").text
+        assert "not square (≈3:2)" in h.tg.last("SendMessage").text.lower()
         await h.feed(callback(user, f"s:studio:{pack.id}:{wide.file_unique_id}"))
-        assert "512×512</b> · square" in h.tg.last("SendMessage").text
-        await h.feed(callback(user, "e:done:"))
+        assert "512×512</b> · square" in h.tg.last("SendMessage").text.lower()
+        await h.feed(confirm(h, user))
         replace = h.tg.last("ReplaceStickerInSet")
         assert replace.old_sticker == wide.file_id and replace.sticker.emoji_list == ["😀"]
 
@@ -251,9 +323,9 @@ def test_double_tap_uploads_once(h: Harness) -> None:
         pack = await h.db.get_pack(name, user.id)
         await h.feed(callback(user, f"pk:add:{pack.id}"))
         await h.feed(message(user, photo=photo()))
-        await h.feed(callback(user, "e:done:"))
         before = h.tg.count("AddStickerToSet")
-        await asyncio.gather(h.feed(callback(user, "em:😀")), h.feed(callback(user, "em:😀")))
+        tap = button(h, user, "😀")
+        await asyncio.gather(h.feed(tap()), h.feed(tap()))
         assert h.tg.count("AddStickerToSet") == before + 1
 
     h.run(scenario)
@@ -271,7 +343,7 @@ def test_failed_render_keeps_previous_options(h: Harness, monkeypatch: pytest.Mo
             raise ConversionError("boom")
 
         monkeypatch.setattr(h.drafts, "convert", broken)
-        await h.feed(callback(user, "e:shape:circle"))
+        await h.feed(button(h, user, "circle")())
         assert draft.opts.shape == "crop" and draft.result is old_result
         assert any("boom" in (getattr(c, "text", "") or "") for c in h.tg.calls[-6:])
 
@@ -317,7 +389,7 @@ def test_unexpected_error_is_reported_to_user(h: Harness, monkeypatch: pytest.Mo
 
         monkeypatch.setattr(h.bot, "download", crash)
         await h.feed(message(user, photo=photo()))
-        assert "something went wrong" in h.tg.last("SendMessage").text
+        assert "something went wrong" in h.tg.last("SendMessage").text.lower()
 
     h.run(scenario)
 
@@ -343,13 +415,13 @@ def test_quick_edits_build_on_each_other(h: Harness) -> None:
     async def scenario() -> None:
         await h.feed(message(user, photo=photo()))
         draft = h.drafts.get(user.id)
-        await asyncio.gather(h.feed(callback(user, "e:shape:circle")), h.feed(callback(user, "e:shape:fit")))
+        await asyncio.gather(h.feed(button(h, user, "circle")()), h.feed(button(h, user, "fit")()))
         # the second tap is either applied on top of the first or politely refused, never lost silently
         assert draft.opts.shape in (
             "circle",
             "fit",
         )  # one applied, the other politely refused or applied after
-        await h.feed(callback(user, "e:shape:rounded"))
+        await h.feed(button(h, user, "rounded")())
         assert draft.opts.shape == "rounded" and draft.result is not None
 
     h.run(scenario)
@@ -363,14 +435,15 @@ def test_forged_callback_values_are_ignored(h: Harness) -> None:
         pack = await h.db.get_pack(name, user.id)
         await h.feed(message(user, photo=photo()))
         draft = h.drafts.get(user.id)
-        await h.feed(callback(user, "e:shape:hexagon"))
+        # a forged button: this draft's number, but a shape that doesn't exist
+        await h.feed(callback(user, f"e:shape:{getattr(draft, 'id', 0)}:hexagon"))
         assert draft.opts.shape == "crop"
 
         await h.feed(callback(user, f"pk:add:{pack.id}"))
         await h.feed(message(user, photo=photo()))
-        await h.feed(callback(user, "e:done:"))
         before = h.tg.count("AddStickerToSet")
-        await h.feed(callback(user, "em:<b>"))
+        # a forged button: the right draft number, but not an emoji
+        await h.feed(callback(user, f"em:<b>:{getattr(h.drafts.get(user.id), 'id', 0)}"))
         assert h.tg.count("AddStickerToSet") == before
 
     h.run(scenario)
@@ -384,10 +457,25 @@ def test_copying_someone_elses_sticker(h: Harness) -> None:
         mine = await h.db.get_pack(await h.make_pack(user), user.id)
         await h.feed(message(user, sticker=foreign))
         await h.feed(callback(user, f"f:copy:{foreign.file_unique_id}"))
-        await h.feed(callback(user, "em:🙏"))
-        await h.feed(callback(user, f"p:{mine.id}"))
+        await h.feed(button(h, user, "🙏")())
+        await h.feed(button(h, user, mine.title)())
         add = h.tg.last("AddStickerToSet")
         assert add.name == mine.name and add.sticker.sticker == foreign.file_id
+
+    h.run(scenario)
+
+
+def test_editing_someone_elses_sticker_offers_its_emoji_first(h: Harness) -> None:
+    owner, user = new_user(), new_user()
+
+    async def scenario() -> None:
+        name = await h.make_pack(owner)
+        foreign = h.tg.sticker("static", "🐱", name)
+        h.tg.sets[name].stickers.append(foreign)
+        await h.feed(message(user, sticker=foreign))
+        await h.feed(callback(user, f"f:studio:{foreign.file_unique_id}"))
+        await h.feed(confirm(h, user))
+        assert labels(h.tg.last("SendMessage"))[0] == "🐱"
 
     h.run(scenario)
 
@@ -399,7 +487,7 @@ def test_buttons_on_inaccessible_messages(h: Harness) -> None:
         old = InaccessibleMessage(chat=Chat(id=user.id, type="private"), message_id=1)
         query = CallbackQuery(id="1", from_user=user, chat_instance="ci", message=old, data="m:home")
         await h.feed(Update(update_id=next(ids), callback_query=query))
-        assert "too old" in h.tg.last("AnswerCallbackQuery").text
+        assert "too old" in h.tg.last("AnswerCallbackQuery").text.lower()
 
     h.run(scenario)
 
@@ -419,7 +507,7 @@ def test_my_packs_has_tabs_for_both_kinds(h: Harness) -> None:
         await h.db.save_outside(user.id, "tay_by_otherbot", "tay")
         await h.feed(message(user, text="/packs"))
         sent = h.tg.last("SendMessage")
-        assert "add existing pack" in sent.text
+        assert "add existing pack" in sent.text.lower()
         assert labels(sent)[:3] == ["✓ made here · 1", "elsewhere · 1", "cats"]
         assert "tay" not in labels(sent)
 
@@ -469,12 +557,12 @@ def test_recreate_outside_pack_keeping_its_name(h: Harness) -> None:
         assert "f:save" in str(h.tg.last("SendMessage").reply_markup)
         await h.feed(callback(user, f"f:save:{source.stickers[0].file_unique_id}"))
         outside = (await h.db.list_outside(user.id))[0]
-        assert "elsewhere" in h.tg.last("SendMessage").text
+        assert "elsewhere" in h.tg.last("SendMessage").text.lower()
 
         await h.feed(callback(user, f"o:recreate:{outside.id}"))
         await h.feed(callback(user, f"o:keep:{outside.id}"))
-        assert "1 of 3 aren't square" in h.tg.last("SendMessage").text
-        await h.feed(callback(user, "q:keep"))
+        assert "1 of 3 aren't square" in h.tg.last("SendMessage").text.lower()
+        await h.feed(button(h, user, "keep as they are")())
 
         create = h.tg.last("CreateNewStickerSet")
         new_name = create.name
@@ -488,7 +576,7 @@ def test_recreate_outside_pack_keeping_its_name(h: Harness) -> None:
         assert [s.file_id for s in source.stickers] == original  # the original is untouched
         assert await h.db.get_pack(new_name, user.id)
         assert not await h.db.list_outside(user.id)  # the copy replaces the bookmark
-        assert "make all square · 1" in str(h.tg.last("SendMessage").reply_markup)
+        assert "make all square · 1" in labels(h.tg.last("SendMessage"))
 
     h.run(scenario)
 
@@ -527,7 +615,10 @@ def test_recreate_reuploads_stickers_telegram_wont_reuse(h: Harness) -> None:
 
 
 def labels(method: TelegramMethod) -> list[str]:
-    return [b.text for row in method.reply_markup.inline_keyboard for b in row]
+    """Button words as plain text; a selected option ("✅ Circle") reads "✓ circle"."""
+    markup = getattr(method, "reply_markup", None)
+    rows = getattr(markup, "inline_keyboard", None) or []
+    return [("✓ " if b.text.startswith("✅") else "") + plain(b.text) for row in rows for b in row]
 
 
 def test_back_leaves_every_kind_of_prompt(h: Harness) -> None:
@@ -538,30 +629,29 @@ def test_back_leaves_every_kind_of_prompt(h: Harness) -> None:
         await h.feed(callback(user, "m:new"))
         assert "back" in labels(h.tg.last("EditMessageText"))
         await h.feed(callback(user, "b:menu:0"))
-        assert "stick with nat" in h.tg.last("EditMessageText").text
+        assert "stick with nat" in h.tg.last("EditMessageText").text.lower()
         await h.feed(message(user, text="not a title"))
         assert h.tg.count("SetStickerSetTitle") == 0 and not await h.db.list_packs(user.id)
 
         # emoji step of a finished draft -> back to the same draft in the studio
         name = await h.make_pack(user)
         pack = await h.db.get_pack(name, user.id)
-        await h.feed(callback(user, f"pk:add:{pack.id}"))
         await h.feed(message(user, photo=photo()))
         draft = h.drafts.get(user.id)
-        await h.feed(callback(user, "e:done:"))
+        await h.feed(confirm(h, user))
         assert "back" in labels(h.tg.last("SendMessage"))
         await h.feed(callback(user, "b:studio:0"))
-        assert h.drafts.get(user.id) is draft and "studio" in h.tg.last("SendMessage").text
+        assert h.drafts.get(user.id) is draft and "look" in h.tg.last("SendMessage").text.lower()
 
         # "edit stickers" explains what to do in a message that stays, with a way back
         await h.feed(callback(user, f"pk:edit:{pack.id}"))
         edit_prompt = h.tg.last("SendMessage")
-        assert "send me the sticker" in edit_prompt.text and "back" in labels(edit_prompt)
+        assert "send me the sticker" in edit_prompt.text.lower() and "back" in labels(edit_prompt)
 
         # renaming a pack -> back to the pack card, nothing renamed
         await h.feed(callback(user, f"pk:rename:{pack.id}"))
         await h.feed(callback(user, f"b:pack:{pack.id}"))
-        assert "of 120 stickers" in h.tg.last("EditMessageText").text
+        assert "of 120 stickers" in h.tg.last("EditMessageText").text.lower()
         await h.feed(message(user, text="should not rename"))
         assert h.tg.count("SetStickerSetTitle") == 0
 
@@ -577,14 +667,16 @@ def test_add_existing_pack_by_button(h: Harness) -> None:
         assert "add existing pack" in labels(h.tg.last("SendMessage"))
 
         await h.feed(callback(user, "m:add_pack"))
-        assert "send me any sticker from the pack" in h.tg.last("EditMessageText").text
+        assert "send me any sticker from the pack" in h.tg.last("EditMessageText").text.lower()
         await h.feed(message(user, text="hello"))  # not a sticker: asked again, nothing saved
-        assert "isn't a sticker" in h.tg.last("SendMessage").text and not await h.db.list_outside(user.id)
+        assert "isn't a sticker" in h.tg.last("SendMessage").text.lower() and not await h.db.list_outside(
+            user.id
+        )
 
         await h.feed(message(user, sticker=source.stickers[0]))
         saved = await h.db.list_outside(user.id)
         assert [o.name for o in saved] == [source.name]
-        assert "elsewhere" in h.tg.last("SendMessage").text
+        assert "elsewhere" in h.tg.last("SendMessage").text.lower()
 
     h.run(scenario)
 
@@ -596,8 +688,8 @@ def test_recreate_can_square_while_copying(h: Harness) -> None:
         source = make_outside_pack(h, f"wide{next(ids)}", "wide", heights=[512, 300, 341, 512])
         outside = await h.db.save_outside(user.id, source.name, source.title)
         await h.feed(callback(user, f"o:keep:{outside.id}"))
-        assert "2 of 4 aren't square" in h.tg.last("SendMessage").text
-        await h.feed(callback(user, "q:crop"))
+        assert "2 of 4 aren't square" in h.tg.last("SendMessage").text.lower()
+        await h.feed(button(h, user, "crop to fill")())
 
         name = h.tg.last("CreateNewStickerSet").name
         copied = h.tg.sets[name].stickers
@@ -630,7 +722,7 @@ def test_kept_name_always_gets_a_random_tail(h: Harness) -> None:
     user = new_user()
 
     async def scenario() -> None:
-        for title, prefix in [("busy", "busy"), ("кошки", "pack")]:
+        for title, prefix in [("busy", "busy"), ("кошки", "koshki"), ("🐱", "pack")]:
             source = make_outside_pack(h, f"src{next(ids)}_by_other_bot", title, heights=[512])
             outside = await h.db.save_outside(user.id, source.name, source.title)
             await h.feed(callback(user, f"o:keep:{outside.id}"))
@@ -652,19 +744,19 @@ def test_studio_walks_through_numbered_steps(h: Harness, monkeypatch: pytest.Mon
         await h.make_pack(user, title="cats")
         await h.feed(message(user, photo=photo()))
         panel = h.tg.last("SendMessage")
-        assert "step 1 of 3" in panel.text and "next" in labels(panel)
-        await h.feed(callback(user, "e:done:"))
-        assert "step 2 of 3 · emoji" in h.tg.last("SendMessage").text
-        await h.feed(callback(user, "em:🙂"))
-        assert "step 3 of 3 · pack" in h.tg.last("SendMessage").text
+        assert "step 1 of 3" in panel.text.lower() and "next" in labels(panel)
+        await h.feed(confirm(h, user))
+        assert "step 2 of 3 · emoji" in h.tg.last("SendMessage").text.lower()
+        await h.feed(button(h, user, "😀")())
+        assert "step 3 of 3 · pack" in h.tg.last("SendMessage").text.lower()
 
         # adding from a pack card already knows the pack, so there are two steps
         pack = (await h.db.list_packs(user.id))[0]
-        await h.feed(callback(user, f"pk:add:{pack.id}"))
+        await h.feed(callback(user, f"pk:add:{pack.id}"))  # adding mode skips the look and the pack
         await h.feed(message(user, photo=photo()))
-        assert "step 1 of 2" in h.tg.last("SendMessage").text
-        await h.feed(callback(user, "e:done:"))
-        assert "step 2 of 2 · emoji" in h.tg.last("SendMessage").text
+        emoji_step = h.tg.last("SendMessage")
+        assert "adding to cats" in emoji_step.text.lower()
+        assert {"change look", "skip"} <= set(labels(emoji_step))
 
     h.run(scenario)
 
@@ -698,11 +790,14 @@ def test_pack_cover_from_any_picture(h: Harness) -> None:
         pack = await h.db.get_pack(name, user.id)
         await h.feed(callback(user, f"pk:cover:{pack.id}"))
         prompt = h.tg.last("SendMessage")
-        assert "doesn't have to be one of its stickers" in prompt.text
+        assert "doesn't have to be one of its stickers" in prompt.text.lower()
         assert labels(prompt) == ["use the first sticker", "back"]
 
         await h.feed(message(user, text="hi"))  # not a picture: asked again
-        assert "send a picture" in h.tg.last("SendMessage").text and h.tg.count("SetStickerSetThumbnail") == 0
+        assert (
+            "send a picture" in h.tg.last("SendMessage").text.lower()
+            and h.tg.count("SetStickerSetThumbnail") == 0
+        )
 
         await h.feed(message(user, photo=photo()))
         cover = h.tg.last("SetStickerSetThumbnail")
@@ -711,5 +806,623 @@ def test_pack_cover_from_any_picture(h: Harness) -> None:
 
         await h.feed(callback(user, f"pk:cover_reset:{pack.id}"))
         assert h.tg.last("SetStickerSetThumbnail").thumbnail is None  # back to the first sticker
+
+    h.run(scenario)
+
+
+def test_new_pack_after_an_abandoned_replace_does_not_replace(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        old = h.tg.sets[name].stickers[0]
+        replaced_before = h.tg.count("ReplaceStickerInSet")
+        await h.feed(callback(user, f"s:replace:{pack.id}:{old.file_unique_id}"))
+        await h.feed(message(user, text="/new"))  # changed their mind
+        await h.feed(message(user, text="fresh"))
+        await h.feed(message(user, photo=photo()))
+        assert not h.drafts.get(user.id).is_replacement
+        await h.feed(confirm(h, user))
+        await h.feed(button(h, user, "😀")())
+        assert h.tg.count("ReplaceStickerInSet") == replaced_before
+        assert h.tg.last("CreateNewStickerSet").title == "fresh"
+        assert h.tg.sets[name].stickers[0].file_id == old.file_id
+
+    h.run(scenario)
+
+
+def test_buttons_under_an_earlier_sticker_do_not_touch_the_new_one(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        await h.make_pack(user, title="cats")
+        pack = (await h.db.list_packs(user.id))[0]
+        # first sticker reaches the pack step
+        await h.feed(message(user, photo=photo()))
+        await h.feed(confirm(h, user))
+        await h.feed(button(h, user, "😀")())
+        old_pick = button(h, user, pack.title)
+        # a second photo starts a new draft; the first one's buttons are still on screen
+        await h.feed(message(user, photo=photo()))
+        before = h.tg.count("AddStickerToSet")
+        await h.feed(old_pick())
+        assert h.tg.count("AddStickerToSet") == before
+        assert "earlier sticker" in h.tg.last("AnswerCallbackQuery").text.lower()
+
+        # the same for an emoji keyboard left under an earlier sticker
+        await h.feed(confirm(h, user))
+        old_emoji = button(h, user, "😎")
+        await h.feed(message(user, photo=photo()))
+        await h.feed(confirm(h, user))
+        await h.feed(old_emoji())
+        assert h.drafts.get(user.id).emojis is None
+
+    h.run(scenario)
+
+
+def test_back_from_emoji_keeps_the_new_pack_name(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        await h.feed(message(user, text="/new"))
+        await h.feed(message(user, text="kept"))
+        await h.feed(message(user, photo=photo()))
+        await h.feed(confirm(h, user))
+        await h.feed(callback(user, "b:studio:0"))
+        await h.feed(confirm(h, user))
+        await h.feed(button(h, user, "😀")())
+        assert h.tg.last("CreateNewStickerSet").title == "kept"
+        assert "what should it be called" not in h.tg.last("SendMessage").text.lower()
+
+    h.run(scenario)
+
+
+def test_a_failed_cover_keeps_waiting_for_a_picture(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    user = new_user()
+
+    async def broken(*args, **kwargs):
+        yield b"not an image"
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        await h.feed(callback(user, f"pk:cover:{pack.id}"))
+        with monkeypatch.context() as m:
+            m.setattr(h.tg, "stream_content", broken)
+            await h.feed(message(user, photo=photo()))
+        assert "try another picture" in h.tg.last("SendMessage").text.lower()
+        await h.feed(message(user, photo=photo()))  # still a cover, not a new sticker
+        assert h.tg.last("SetStickerSetThumbnail").name == name
+        assert h.drafts.get(user.id) is None
+
+    h.run(scenario)
+
+
+def test_full_pack_offers_the_other_packs(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        full_name = await h.make_pack(user, title="full")
+        other_name = await h.make_pack(user, title="roomy")
+        full = await h.db.get_pack(full_name, user.id)
+        h.tg.full_sets.add(full_name)
+        await h.feed(callback(user, f"pk:add:{full.id}"))
+        await h.feed(message(user, photo=photo()))
+        await h.feed(button(h, user, "😀")())
+        offer = h.tg.last("EditMessageText")
+        assert "pick another pack" in offer.text.lower() and labels(offer)[1:2] == ["roomy"]
+        other = await h.db.get_pack(other_name, user.id)
+        await h.feed(button(h, user, other.title)())
+        assert h.tg.last("AddStickerToSet").name == other_name
+
+    h.run(scenario)
+
+
+def test_pack_picker_pages_and_voice_messages_get_an_answer(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        for n in range(10):
+            await h.make_pack(user, title=f"p{n}")
+        await h.feed(message(user, photo=photo()))
+        await h.feed(confirm(h, user))
+        await h.feed(button(h, user, "😀")())
+        shown = labels(h.tg.last("SendMessage"))
+        assert len([t for t in shown if t.startswith("p")]) == 8 and "1 of 2" in shown
+        await h.feed(button(h, user, "›")())
+        assert "2 of 2" in labels(h.tg.last("EditMessageReplyMarkup"))
+
+        voice = Voice(file_id="V", file_unique_id="v", duration=2)
+        await h.feed(message(user, voice=voice))
+        assert "send me a photo" in h.tg.last("SendMessage").text.lower()
+
+    h.run(scenario)
+
+
+def test_new_pack_drops_a_prepared_replacement(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        old = h.tg.sets[name].stickers[0]
+        replaced_before = h.tg.count("ReplaceStickerInSet")
+        await h.feed(callback(user, f"s:replace:{pack.id}:{old.file_unique_id}"))
+        await h.feed(message(user, photo=photo()))  # the replacement is ready in the studio
+        old_confirm = button(h, user, "replace sticker")
+        await h.feed(message(user, text="/new"))
+        await h.feed(message(user, text="something else"))
+        await h.feed(old_confirm())
+        assert h.tg.count("ReplaceStickerInSet") == replaced_before
+        assert h.tg.sets[name].stickers[0].file_id == old.file_id
+
+    h.run(scenario)
+
+
+def test_studio_emoji_buttons_cannot_edit_a_published_sticker(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        published = h.tg.sets[name].stickers[0]
+        await h.feed(message(user, photo=photo()))
+        await h.feed(confirm(h, user))
+        studio_emoji = button(h, user, "🔥")  # the new photo's emoji keyboard
+        await h.feed(message(user, sticker=published))
+        await h.feed(callback(user, f"s:emoji:{pack.id}:{published.file_unique_id}"))
+        before = h.tg.count("SetStickerEmojiList")
+        await h.feed(studio_emoji())
+        assert h.tg.count("SetStickerEmojiList") == before
+        await h.feed(button(h, user, "🔥")())  # its own keyboard still works
+        assert h.tg.last("SetStickerEmojiList").emoji_list == ["🔥"]
+
+    h.run(scenario)
+
+
+def test_cancel_during_conversion_discards_the_draft(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    user = new_user()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def scenario() -> None:
+        real = h.drafts.convert
+
+        async def slow(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(h.drafts, "convert", slow)
+        converting = asyncio.create_task(h.feed(message(user, photo=photo())))
+        await started.wait()
+        await h.feed(message(user, text="/cancel"))
+        cancelled_at = len(h.tg.calls)
+        release.set()
+        await converting
+        assert h.drafts.get(user.id) is None
+        later = [getattr(c, "text", "") or "" for c in h.tg.calls[cancelled_at:]]
+        assert not any("look" in t for t in later)
+
+    h.run(scenario)
+
+
+def test_broken_replacement_keeps_its_target(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    user = new_user()
+
+    async def broken(*args, **kwargs):
+        yield b"not an image"
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        old = h.tg.sets[name].stickers[0]
+        await h.feed(callback(user, f"s:replace:{pack.id}:{old.file_unique_id}"))
+        with monkeypatch.context() as m:
+            m.setattr(h.tg, "stream_content", broken)
+            await h.feed(
+                message(user, document=Document(file_id="D", file_unique_id="d", mime_type="image/png"))
+            )
+        await h.feed(message(user, photo=photo()))  # a good file now
+        assert h.drafts.get(user.id).is_replacement
+
+    h.run(scenario)
+
+
+def test_refused_replacement_returns_to_the_studio(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        old = h.tg.sets[name].stickers[0]
+        await h.feed(callback(user, f"s:replace:{pack.id}:{old.file_unique_id}"))
+        await h.feed(message(user, photo=photo()))
+        h.tg.refuse_replace = True
+        try:
+            await h.feed(button(h, user, "replace sticker")())
+        finally:
+            h.tg.refuse_replace = False
+        assert "replace sticker" in labels(h.tg.last("SendMessage"))  # the studio is back: retry or cancel
+        await h.feed(button(h, user, "replace sticker")())
+        assert h.tg.last("ReplaceStickerInSet").old_sticker == old.file_id
+
+    h.run(scenario)
+
+
+def test_full_pack_stays_hidden_on_every_page(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        for n in range(10):
+            await h.make_pack(user, title=f"q{n}")
+        full = (await h.db.list_packs(user.id))[0]
+        h.tg.full_sets.add(full.name)
+        await h.feed(callback(user, f"pk:add:{full.id}"))
+        await h.feed(message(user, photo=photo()))
+        await h.feed(button(h, user, "😀")())
+        first = labels(h.tg.last("EditMessageText"))
+        await h.feed(button(h, user, "›")())
+        second = labels(h.tg.last("EditMessageReplyMarkup"))
+        shown = {t for t in first + second if t.startswith("q")}
+        assert full.title not in shown and len(shown) == 9
+
+    h.run(scenario)
+
+
+def test_buttons_from_an_older_version_get_an_answer(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        await h.feed(callback(user, "p:1"))  # the pack picker's format before draft ids
+        assert "out of date" in h.tg.last("AnswerCallbackQuery").text.lower()
+
+    h.run(scenario)
+
+
+def test_next_under_an_old_photo_cannot_confirm_a_replacement(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        old = h.tg.sets[name].stickers[0]
+        await h.feed(message(user, photo=photo()))
+        old_next = button(h, user, "next")  # the first photo's studio stays in the chat
+        await h.feed(message(user, text="/new"))
+        await h.feed(callback(user, f"s:replace:{pack.id}:{old.file_unique_id}"))
+        await h.feed(message(user, photo=photo()))  # a replacement is now open
+        replaced_before = h.tg.count("ReplaceStickerInSet")
+        await h.feed(old_next())
+        assert h.tg.count("ReplaceStickerInSet") == replaced_before
+        assert h.tg.sets[name].stickers[0].file_id == old.file_id
+        assert h.drafts.get(user.id).is_replacement  # the open replacement is untouched
+
+    h.run(scenario)
+
+
+def test_emoji_buttons_of_one_published_sticker_never_edit_another(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        h.tg.sets[name].stickers.append(h.tg.sticker("static", "😀", name))
+        first, second = h.tg.sets[name].stickers[:2]
+        await h.feed(callback(user, f"s:emoji:{pack.id}:{first.file_unique_id}"))
+        fire_for_first = button(h, user, "🔥")
+        await h.feed(callback(user, f"s:emoji:{pack.id}:{second.file_unique_id}"))
+        await h.feed(fire_for_first())
+        assert h.tg.last("SetStickerEmojiList").sticker == first.file_id
+
+    h.run(scenario)
+
+
+def test_new_pack_started_during_an_upload_survives_it(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        await h.feed(callback(user, f"pk:add:{pack.id}"))
+        await h.feed(message(user, photo=photo()))
+        h.tg.hold_uploads, h.tg.upload_started = asyncio.Event(), asyncio.Event()
+        try:
+            uploading = asyncio.create_task(h.feed(button(h, user, "😀")()))
+            await h.tg.upload_started.wait()  # the sticker is on its way to Telegram
+            await h.feed(message(user, text="/new"))
+            h.tg.hold_uploads.set()
+            await uploading
+        finally:
+            h.tg.hold_uploads = None
+        await h.feed(message(user, text="after the upload"))
+        assert "is almost real" in h.tg.last("SendMessage").text.lower()  # the title was taken, not ignored
+
+    h.run(scenario)
+
+
+def test_cancel_during_a_rerender_keeps_the_studio_closed(
+    h: Harness, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    user = new_user()
+    started, release = asyncio.Event(), asyncio.Event()
+
+    async def scenario() -> None:
+        await h.feed(message(user, photo=photo()))
+        real = h.drafts.convert
+
+        async def slow(*args, **kwargs):
+            started.set()
+            await release.wait()
+            return await real(*args, **kwargs)
+
+        monkeypatch.setattr(h.drafts, "convert", slow)
+        rerendering = asyncio.create_task(h.feed(button(h, user, "circle")()))
+        await started.wait()
+        await h.feed(message(user, text="/cancel"))
+        cancelled_at = len(h.tg.calls)
+        release.set()
+        await rerendering
+        later = [type(c).__name__ for c in h.tg.calls[cancelled_at:]]
+        assert "SendSticker" not in later and h.drafts.get(user.id) is None
+
+    h.run(scenario)
+
+
+def test_an_older_recreate_question_cannot_answer_a_newer_one(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        first = make_outside_pack(h, f"one{next(ids)}", "one", heights=[300, 512])
+        second = make_outside_pack(h, f"two{next(ids)}", "two", heights=[300, 512])
+        a = await h.db.save_outside(user.id, first.name, first.title)
+        b = await h.db.save_outside(user.id, second.name, second.title)
+        await h.feed(callback(user, f"o:keep:{a.id}"))
+        old_answer = button(h, user, "keep as they are")
+        await h.feed(callback(user, f"o:keep:{b.id}"))
+        created_before = h.tg.count("CreateNewStickerSet")
+        await h.feed(old_answer())
+        assert h.tg.count("CreateNewStickerSet") == created_before
+        assert "out of date" in h.tg.last("AnswerCallbackQuery").text.lower()
+
+    h.run(scenario)
+
+
+def test_any_sticker_closes_an_open_question(h: Harness) -> None:
+    owner, user = new_user(), new_user()
+
+    async def scenario() -> None:
+        foreign = h.tg.sets[await h.make_pack(owner)].stickers[0]
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        mine = h.tg.sets[name].stickers[0]
+        await h.feed(callback(user, f"s:keywords:{pack.id}:{mine.file_unique_id}"))
+        await h.feed(message(user, sticker=foreign))  # a new topic
+        before = h.tg.count("SetStickerKeywords")
+        await h.feed(message(user, text="hello"))
+        assert h.tg.count("SetStickerKeywords") == before
+
+    h.run(scenario)
+
+
+def test_new_link_moves_the_pack_and_drops_the_old_one(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        old_name = await h.make_pack(user, title="simply lovely")
+        stickers = h.tg.sets[old_name].stickers
+        stickers += [
+            h.tg.sticker("static", "🔥", old_name, height=300),
+            h.tg.sticker("video", "😎", old_name),
+        ]
+        original = [s.file_id for s in stickers]
+        pack = await h.db.get_pack(old_name, user.id)
+
+        await h.feed(callback(user, f"pk:relink:{pack.id}"))
+        assert "simply_lovely" in h.tg.last("EditMessageText").text.lower()
+        await h.feed(button(h, user, "move to a new link")())
+
+        create = h.tg.last("CreateNewStickerSet")
+        assert re.fullmatch(rf"simply_lovely_[a-z0-9]{{5}}_by_{BOT_USER.username}", create.name)
+        moved = [create.stickers[0].sticker] + [
+            c.sticker.sticker
+            for c in h.tg.calls
+            if type(c).__name__ == "AddStickerToSet" and c.name == create.name
+        ]
+        assert moved == original  # every sticker, in order, as is
+        assert h.tg.last("DeleteStickerSet").name == old_name
+        same = await h.db.get_pack_by_id(pack.id, user.id)
+        assert same.name == create.name and same.title == "simply lovely"  # same id, new link
+
+    h.run(scenario)
+
+
+def test_new_link_keeps_the_old_pack_if_anything_was_refused(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        old_name = await h.make_pack(user, title="careful")
+        h.tg.sets[old_name].stickers.append(h.tg.sticker("static", "🔥", old_name))
+        pack = await h.db.get_pack(old_name, user.id)
+        deleted_before = h.tg.count("DeleteStickerSet")
+        h.tg.refuse_adds = True
+        try:
+            await h.feed(callback(user, f"pk:relink_yes:{pack.id}"))
+        finally:
+            h.tg.refuse_adds = False
+        assert h.tg.count("DeleteStickerSet") == deleted_before  # nothing is lost
+        assert "the old pack stays" in h.tg.last("EditMessageText").text.lower()
+        names = {p.name for p in await h.db.list_packs(user.id)}
+        assert old_name in names and len(names) == 2
+
+    h.run(scenario)
+
+
+def test_new_link_rides_out_a_brief_connection_drop(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    user = new_user()
+    monkeypatch.setattr(service, "RETRY_DELAYS", (0.0, 0.0))
+
+    async def scenario() -> None:
+        old_name = await h.make_pack(user, title="blip")
+        h.tg.sets[old_name].stickers.extend(h.tg.sticker("static", "🔥", old_name) for _ in range(3))
+        pack = await h.db.get_pack(old_name, user.id)
+        h.tg.drops_left = 2  # two failures in a row, then the connection is back
+        await h.feed(callback(user, f"pk:relink_yes:{pack.id}"))
+        moved = await h.db.get_pack_by_id(pack.id, user.id)
+        assert moved.name != old_name and len(h.tg.sets[moved.name].stickers) == 4
+        assert old_name not in h.tg.sets
+
+    h.run(scenario)
+
+
+def test_a_lost_connection_leaves_no_half_copy(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    user = new_user()
+    monkeypatch.setattr(service, "RETRY_DELAYS", (0.0, 0.0))
+
+    async def scenario() -> None:
+        old_name = await h.make_pack(user, title="cut")
+        h.tg.sets[old_name].stickers.extend(h.tg.sticker("static", "🔥", old_name) for _ in range(3))
+        pack = await h.db.get_pack(old_name, user.id)
+        h.tg.network_down = True
+        try:
+            await h.feed(callback(user, f"pk:relink_yes:{pack.id}"))
+        finally:
+            h.tg.network_down = False
+        half_copy = h.tg.last("CreateNewStickerSet").name
+        assert half_copy not in h.tg.sets  # the partial copy was removed
+        assert len(h.tg.sets[old_name].stickers) == 4  # the original is untouched
+        assert (await h.db.get_pack_by_id(pack.id, user.id)).name == old_name
+        assert "nothing was changed" in h.tg.last("EditMessageText").text.lower()
+
+    h.run(scenario)
+
+
+def test_an_emoji_sent_during_the_look_step_is_taken_as_its_emoji(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        await h.feed(message(user, text="/new"))
+        await h.feed(message(user, text="emoji first"))
+        await h.feed(message(user, photo=photo()))  # the look step is open
+        await h.feed(message(user, text="hello"))  # not an emoji: a nudge, nothing created
+        assert "tap next" in h.tg.last("SendMessage").text.lower()
+        created = h.tg.count("CreateNewStickerSet")
+        await h.feed(message(user, text="🔥"))  # forgot to tap Next: still works
+        assert h.tg.count("CreateNewStickerSet") == created + 1
+        assert h.tg.last("CreateNewStickerSet").stickers[0].emoji_list == ["🔥"]
+
+    h.run(scenario)
+
+
+def test_result_answers_the_photo_and_offers_another_pack(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        await h.make_pack(user, title="first")
+        await h.make_pack(user, title="second")
+        photo_msg = message(user, photo=photo())
+        await h.feed(photo_msg)
+        await h.feed(confirm(h, user))
+        await h.feed(button(h, user, "😀")())
+        await h.feed(button(h, user, "first")())
+        sticker = h.tg.last("SendSticker")
+        assert sticker.reply_parameters.message_id == photo_msg.message.message_id  # what went where
+        result = h.tg.last("SendMessage")
+        assert labels(result) == ["another sticker", "another pack", "manage pack", "view pack"]
+        await h.feed(button(h, user, "another pack")())
+        listing = h.tg.last("SendMessage")  # a new message: the result above stays
+        assert listing is not result and "second" in labels(listing)
+
+    h.run(scenario)
+
+
+def test_animated_image_file_becomes_a_video_sticker(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    user = new_user()
+
+    async def animated_webp(*args, **kwargs):
+        frames = [
+            Image.new("RGBA", (300, 300), c) for c in ((255, 0, 0, 255), (0, 255, 0, 255), (0, 0, 255, 255))
+        ]
+        buf = io.BytesIO()
+        frames[0].save(buf, "WEBP", save_all=True, append_images=frames[1:], duration=200, loop=0)
+        yield buf.getvalue()
+
+    async def scenario() -> None:
+        monkeypatch.setattr(h.tg, "stream_content", animated_webp)
+        await h.feed(
+            message(user, document=Document(file_id="A", file_unique_id="a", mime_type="image/webp"))
+        )
+        draft = h.drafts.get(user.id)
+        assert draft.is_video and draft.result.duration == pytest.approx(0.6, abs=0.1)
+
+    h.run(scenario)
+
+
+def test_cover_for_a_pack_of_video_stickers(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        h.tg.sets[name].stickers[0] = h.tg.sticker("video", "😀", name)
+        pack = await h.db.get_pack(name, user.id)
+        await h.feed(callback(user, f"pk:cover:{pack.id}"))
+        await h.feed(message(user, photo=photo()))
+        cover = h.tg.last("SetStickerSetThumbnail")
+        assert cover.format == "video" and len(cover.thumbnail.data) <= 32 * 1024
+        assert "new cover is on" in str([getattr(c, "text", "") for c in h.tg.calls[-4:]]).lower()
+
+    h.run(scenario)
+
+
+def test_adding_mode_takes_photo_after_photo_until_done(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user, title="bulk")
+        pack = await h.db.get_pack(name, user.id)
+        await h.feed(callback(user, f"pk:pshape:{pack.id}"))
+        await h.feed(button(h, user, "circle")())  # the pack's shape for new stickers
+        await h.feed(callback(user, f"pk:add:{pack.id}"))
+        for emoji in ("🔥", "😎"):
+            await h.feed(message(user, photo=photo()))
+            assert h.drafts.get(user.id).opts.shape == "circle"
+            await h.feed(button(h, user, emoji)())
+            assert h.tg.last("AddStickerToSet").sticker.emoji_list == [emoji]
+            assert "send the next one" in h.tg.last("SendMessage").text.lower()
+        assert len(h.tg.sets[name].stickers) == 3
+
+        await h.feed(message(user, photo=photo()))
+        await h.feed(button(h, user, "skip")())  # drop one, the mode stays on
+        assert "skipped" in h.tg.last("EditMessageText").text.lower()
+
+        await h.feed(button(h, user, "done")())
+        await h.feed(message(user, photo=photo()))  # mode off: the look step is back
+        assert "step 1 of 3" in h.tg.last("SendMessage").text.lower()
+
+    h.run(scenario)
+
+
+def test_download_any_sticker_as_a_file(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    owner, user = new_user(), new_user()
+
+    async def webp(*args, **kwargs):
+        buf = io.BytesIO()
+        Image.new("RGBA", (512, 512), (255, 0, 0, 128)).save(buf, "WEBP")
+        yield buf.getvalue()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        mine = h.tg.sets[name].stickers[0]
+        monkeypatch.setattr(h.tg, "stream_content", webp)
+        await h.feed(callback(user, f"s:download:{pack.id}:{mine.file_unique_id}"))
+        png = h.tg.last("SendDocument").document
+        assert png.filename == "sticker.png" and Image.open(io.BytesIO(png.data)).format == "PNG"
+
+        other = h.tg.sets[await h.make_pack(owner)]
+        other.stickers[0] = h.tg.sticker("video", "😎", other.name)
+        await h.feed(message(user, sticker=other.stickers[0]))
+        await h.feed(button(h, user, "download")())
+        assert h.tg.last("SendDocument").document.filename == "sticker.webm"
 
     h.run(scenario)

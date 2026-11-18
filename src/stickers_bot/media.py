@@ -17,9 +17,11 @@ from math import gcd
 from pathlib import Path
 
 import imageio_ffmpeg
-from PIL import Image, ImageChops, ImageDraw, ImageOps
+from PIL import Image, ImageChops, ImageDraw, ImageOps, ImageSequence
+from pillow_heif import register_heif_opener
 
 FFMPEG = imageio_ffmpeg.get_ffmpeg_exe()
+register_heif_opener()  # iPhone photos sent as files are HEIC
 logger = logging.getLogger(__name__)
 
 STATIC_LIMIT = 512 * 1024
@@ -152,6 +154,13 @@ def _open_image(data: bytes) -> Image.Image:
         raise ConversionError("i couldn't open this image") from exc
 
 
+def sticker_as_png(data: bytes) -> bytes:
+    """A still sticker (WEBP) as PNG, which any app or gallery can save."""
+    buf = io.BytesIO()
+    _open_image(data).save(buf, "PNG")
+    return buf.getvalue()
+
+
 def has_transparency(data: bytes) -> bool:
     """Tell whether an image actually uses its alpha channel."""
     try:
@@ -178,7 +187,8 @@ def render_static(data: bytes, opts: EditOptions) -> RenderResult:
     content.putalpha(ImageChops.multiply(content.getchannel("A"), mask))
 
     canvas = Image.new("RGBA", lay.canvas, (0, 0, 0, 0))
-    canvas.paste(content, lay.offset, content)
+    # alpha_composite, not paste(mask=content): pasting with itself as the mask applies alpha twice
+    canvas.alpha_composite(content, lay.offset)
     return RenderResult(_encode_webp(canvas), canvas.width, canvas.height, source_size=src.size)
 
 
@@ -188,6 +198,48 @@ def render_cover(data: bytes) -> bytes:
     buf = io.BytesIO()
     img.save(buf, "WEBP", quality=90)
     return buf.getvalue()
+
+
+def animated_source(data: bytes) -> bytes | None:
+    """For an animated image file, the animation in a form any ffmpeg reads; None for a still image.
+
+    GIF and APNG go as they are. Animated WEBP is repacked as APNG, because older ffmpeg builds
+    (e.g. the ones in Linux distributions) can't decode it.
+    """
+    try:
+        with Image.open(io.BytesIO(data)) as im:
+            n = getattr(im, "n_frames", 1)
+            if n < 2:
+                return None
+            if n * im.width * im.height > MAX_PIXELS:
+                raise ConversionError("this animation is too long or too large. send a shorter one")
+            if im.format in ("GIF", "PNG"):
+                return data
+            frames, durations = [], []
+            for frame in ImageSequence.Iterator(im):
+                frames.append(frame.convert("RGBA"))
+                durations.append(frame.info.get("duration") or 100)
+    except (OSError, ValueError, Image.DecompressionBombError):
+        return None
+    buf = io.BytesIO()
+    frames[0].save(buf, "PNG", save_all=True, append_images=frames[1:], duration=durations, loop=0)
+    return buf.getvalue()
+
+
+async def render_cover_video(data: bytes) -> bytes:
+    """A cover for a pack of video stickers: Telegram wants a 100x100 WEBM of at most 32 KB."""
+    with tempfile.TemporaryDirectory(prefix="cover_") as tmp:
+        still, out = Path(tmp) / "cover.png", Path(tmp) / "cover.webm"
+        ImageOps.fit(_open_image(data), (100, 100), Image.Resampling.LANCZOS).save(still)
+        code, err = await _run(
+            FFMPEG, "-y", "-hide_banner", "-loglevel", "error", "-loop", "1", "-framerate", "1",
+            "-i", str(still), "-t", "1", "-an", "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p",
+            "-crf", "40", "-b:v", "0", str(out),
+        )  # fmt: skip
+        if code != 0:
+            logger.warning("ffmpeg cover failed with code %s: %s", code, err.strip()[-500:])
+            raise ConversionError("i couldn't make a cover from this picture")
+        return out.read_bytes()
 
 
 def _encode_webp(img: Image.Image) -> bytes:
@@ -268,7 +320,11 @@ async def render_video(data: bytes, opts: EditOptions) -> RenderResult:
         graph = (
             f"[0:v]{','.join(chain)}[v];"
             f"[1:v]format=gray,scale={cw}:{ch}[m];"
-            f"[v][m]alphamerge[fg];"
+            # alphamerge would replace the source's own alpha, so multiply it with the shape mask first
+            f"[v]split[rgb][src];"
+            f"[src]alphaextract[a];"
+            f"[a][m]blend=all_mode=multiply:shortest=1[am];"
+            f"[rgb][am]alphamerge[fg];"
             f"[2:v]format=rgba[bg];"
             f"[bg][fg]overlay={ox}:{oy}:shortest=1:format=auto"
         )
@@ -319,7 +375,8 @@ async def render_video(data: bytes, opts: EditOptions) -> RenderResult:
                     out.read_bytes(),
                     *lay.canvas,
                     source_size=(info.width, info.height),
-                    duration=out_dur,
+                    # GIF and APNG report no duration up front, so read it from the finished file
+                    duration=(await probe_video(out)).duration or out_dur,
                     source_duration=info.duration,
                 )
         raise ConversionError("this video won't fit into 256 kb. try a shorter or calmer clip")

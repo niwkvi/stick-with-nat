@@ -22,6 +22,7 @@ from ..service import (
     describe_formats,
     explain,
     new_set_name,
+    send_sticker_file,
     sticker_format,
 )
 from ..states import Flow
@@ -64,12 +65,13 @@ async def on_sticker(message: Message, bot: Bot, state: FSMContext, db: Database
     # ownership comes only from our own records: Telegram lets the bot edit every set it
     # created, whoever asks, so trusting a sticker's set name would let users edit others' packs
     st = message.sticker
+    # a sticker is a new topic: whatever was asked before (title, keywords...) no longer applies
+    await state.set_state(None)
     if st.type == "custom_emoji":
         await message.answer("emoji packs are on the way. for now it's regular stickers only")
         return
     pack = await db.get_pack(st.set_name, message.from_user.id) if st.set_name else None
     if pack:
-        await state.set_state(None)
         await show_sticker_menu(message, bot, db, pack, st.file_unique_id, edit=False)
         return
 
@@ -110,14 +112,16 @@ async def on_foreign(
         case "save":
             if info.get("set"):
                 await save_outside(cb.message, bot, db, cb.from_user.id, info["set"])
+        case "download":
+            await send_sticker_file(bot, cb.message.chat.id, info["file_id"], info["format"])
         case "studio":
             await state.update_data(new_from_draft=False)
             await open_in_studio(
                 bot, cb.message.chat.id, cb.from_user.id, info["file_id"],
-                info["format"] == "video", "crop", None, drafts,
+                info["format"] == "video", "crop", None, drafts, emoji_hint=info["emoji"],
             )  # fmt: skip
         case _:
-            draft = Draft(copy_file_id=info["file_id"], copy_format=info["format"], copy_emoji=info["emoji"])
+            draft = Draft(copy_file_id=info["file_id"], copy_format=info["format"], emoji_hint=info["emoji"])
             drafts.put(cb.from_user.id, draft)
             await state.update_data(new_from_draft=False)
             await route_draft(cb.message, cb.from_user.id, bot, state, db, drafts, draft)

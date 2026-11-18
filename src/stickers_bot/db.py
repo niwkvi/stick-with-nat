@@ -18,7 +18,8 @@ CREATE TABLE IF NOT EXISTS packs (
     user_id    INTEGER NOT NULL,
     title      TEXT NOT NULL,
     kind       TEXT NOT NULL DEFAULT 'regular',
-    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP
+    created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP,
+    shape      TEXT NOT NULL DEFAULT 'crop'
 );
 CREATE INDEX IF NOT EXISTS packs_user ON packs(user_id);
 -- packs made outside this bot that a user saved by sending a sticker from them; read-only bookmarks
@@ -39,6 +40,7 @@ class Pack:
     user_id: int
     title: str
     kind: str
+    shape: str = "crop"  # how stickers added in adding mode are shaped
 
     @property
     def link(self) -> str:
@@ -64,6 +66,9 @@ class Database:
     async def init(self) -> None:
         async with aiosqlite.connect(self.path) as db:
             await db.executescript(SCHEMA)
+            columns = {row[1] for row in await (await db.execute("PRAGMA table_info(packs)")).fetchall()}
+            if "shape" not in columns:  # databases made before packs had a shape
+                await db.execute("ALTER TABLE packs ADD COLUMN shape TEXT NOT NULL DEFAULT 'crop'")
             await db.commit()
 
     async def add_pack(self, name: str, user_id: int, title: str, kind: str = "regular") -> Pack:
@@ -81,7 +86,7 @@ class Database:
     async def get_pack_by_id(self, pack_id: int, user_id: int) -> Pack | None:
         async with aiosqlite.connect(self.path) as db:
             cur = await db.execute(
-                "SELECT id, name, user_id, title, kind FROM packs WHERE id = ? AND user_id = ?",
+                "SELECT id, name, user_id, title, kind, shape FROM packs WHERE id = ? AND user_id = ?",
                 (pack_id, user_id),
             )
             row = await cur.fetchone()
@@ -90,14 +95,14 @@ class Database:
     async def get_pack(self, name: str, user_id: int) -> Pack | None:
         async with aiosqlite.connect(self.path) as db:
             cur = await db.execute(
-                "SELECT id, name, user_id, title, kind FROM packs WHERE name = ? AND user_id = ?",
+                "SELECT id, name, user_id, title, kind, shape FROM packs WHERE name = ? AND user_id = ?",
                 (name, user_id),
             )
             row = await cur.fetchone()
         return Pack(*row) if row else None
 
     async def list_packs(self, user_id: int, kind: str | None = None) -> list[Pack]:
-        query = "SELECT id, name, user_id, title, kind FROM packs WHERE user_id = ?"
+        query = "SELECT id, name, user_id, title, kind, shape FROM packs WHERE user_id = ?"
         args: tuple = (user_id,)
         if kind:
             query += " AND kind = ?"
@@ -107,6 +112,17 @@ class Database:
             cur = await db.execute(query, args)
             rows = await cur.fetchall()
         return [Pack(*r) for r in rows]
+
+    async def move_pack(self, pack_id: int, new_name: str) -> None:
+        """Point a pack at its new set; the id stays, so buttons and bookmarks keep working."""
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute("UPDATE packs SET name = ? WHERE id = ?", (new_name, pack_id))
+            await db.commit()
+
+    async def set_shape(self, pack_id: int, shape: str) -> None:
+        async with aiosqlite.connect(self.path) as db:
+            await db.execute("UPDATE packs SET shape = ? WHERE id = ?", (shape, pack_id))
+            await db.commit()
 
     async def rename_pack(self, name: str, title: str) -> None:
         async with aiosqlite.connect(self.path) as db:

@@ -2,8 +2,9 @@
 
 Copy rules: lowercase everywhere; no trailing period on short lines, paragraphs, captions
 and notifications (periods may still separate sentences inside a paragraph); no punctuation
-in buttons and headings; ♡ is the bot's mark; emoji only when functional; natural humour,
-never forced. Long instructions, if any, keep normal punctuation.
+in buttons and headings; every button starts with an emoji icon, and a selected option shows
+✅ instead of its icon; ♡ is the bot's mark; in prose, emoji only when functional; natural
+humour, never forced. Long instructions, if any, keep normal punctuation.
 """
 
 from __future__ import annotations
@@ -22,6 +23,8 @@ PAGE_SIZE = 8  # packs per page in /packs
 
 QUICK_EMOJI = ["😀", "😂", "🥰", "😎", "😭", "😡", "👍", "❤️", "🔥", "✨", "🤔", "🙏"]
 
+# button icons help the eye find a button; a selected option shows ✅ instead of its icon
+SHAPE_ICONS = {"crop": "⬛", "fit": "🔲", "original": "🖼", "circle": "⚪", "rounded": "🟦"}
 SHAPE_LABELS = {
     "crop": "square",
     "fit": "fit",
@@ -32,11 +35,12 @@ SHAPE_LABELS = {
 
 
 class MenuCB(CallbackData, prefix="m"):
-    action: str  # home | new | packs | help | add_pack
+    action: str  # home | new | packs | browse | help | add_pack
 
 
 class EditCB(CallbackData, prefix="e"):
-    action: str  # shape | timing | done | cancel
+    action: str  # shape | timing | look | done | cancel
+    draft: int  # every studio button belongs to one draft; a newer draft must not be touched
     value: str = ""
 
 
@@ -47,28 +51,43 @@ class PacksCB(CallbackData, prefix="pl"):
 
 class PickCB(CallbackData, prefix="p"):
     pack_id: int  # 0 = new pack
+    draft: int
+
+
+class PickPageCB(CallbackData, prefix="pp"):
+    page: int
+    draft: int
 
 
 class EmojiCB(CallbackData, prefix="em"):
     emoji: str
+    draft: int
+
+
+class StickerEmojiCB(CallbackData, prefix="se"):
+    """An emoji for one published sticker: the button names the sticker it was shown for."""
+
+    emoji: str
+    pack_id: int
+    uid: str
 
 
 class PackCB(CallbackData, prefix="pk"):
-    # open | add | rename | edit | cover | cover_reset | delete | delete_yes
-    # | square | square_crop | square_fit
+    # open | add | done_adding | pshape | rename | edit | cover | cover_reset | delete | delete_yes
+    # | square | square_crop | square_fit | relink | relink_yes
     action: str
     pack_id: int
 
 
 class StickerCB(CallbackData, prefix="s"):
-    # studio | emoji | keywords | first | prev | next | last | replace | delete | delete_yes
+    # studio | emoji | keywords | first | prev | next | last | replace | download | delete | delete_yes
     action: str
     pack_id: int
     uid: str
 
 
 class ForeignCB(CallbackData, prefix="f"):
-    action: str  # copy | studio | save
+    action: str  # copy | studio | save | download
     uid: str
 
 
@@ -79,6 +98,12 @@ class OutsideCB(CallbackData, prefix="o"):
 
 class SquareCB(CallbackData, prefix="q"):
     shape: str  # crop | fit | keep: what to do with non-square stickers while recreating a pack
+    request: int  # which recreate question this answers
+
+
+class ShapeCB(CallbackData, prefix="sh"):
+    pack_id: int
+    shape: str  # the shape stickers get in adding mode
 
 
 class BackCB(CallbackData, prefix="b"):
@@ -111,7 +136,7 @@ HELP = (
     "512 px · videos up to 3 s · 120 stickers per pack"
 )
 
-ASK_TITLE = "<b>new pack</b>\n\nwhat should it be called? up to 64 characters"
+ASK_TITLE = "<b>new pack</b>\n\nwhat should it be called? everyone will see it. up to 64 characters"
 ASK_EMOJI = "which emoji should it answer to? tap one or send your own, up to 20"
 ASK_PACK_STICKER = (
     "<b>add existing pack</b>\n\n"
@@ -133,12 +158,16 @@ SEND_REPLACEMENT = "send the replacement. it will take this sticker's place, emo
 CANCELLED = "never mind, then. send something whenever"
 PROCESSING = "<i>working on it…</i>"
 EXPIRED = "this draft has expired. send the media again"
+LOOK_HINT = "tap next to keep going, or cancel"
+LOOK_HINT_REPLACE = "tap replace sticker to keep going, or cancel"
+EARLIER_STICKER = "this was for an earlier sticker. use the buttons under the latest one"
 NOT_EMOJI = "that doesn't look like an emoji. send one, or a few"
 FALLBACK = "send me a photo, gif or video to make a sticker, or a sticker to edit or copy it"
 
 
 def editor_text(draft: Draft) -> str:
-    header = "<b>studio</b>" if draft.is_replacement else f"<b>studio</b> · step 1 of {draft.steps}"
+    plain = draft.is_replacement or draft.adding_title
+    header = "<b>look</b>" if plain else f"<b>look</b> · step 1 of {draft.steps}"
     lines = [header, ""]
     r, o = draft.result, draft.opts
     if r:
@@ -157,6 +186,11 @@ def editor_text(draft: Draft) -> str:
 
 
 def emoji_step_text(draft: Draft) -> str:
+    if draft.adding_title:
+        return (
+            f"<b>adding to {escape(draft.adding_title)}</b>\n\n"
+            "which emoji should it answer to? tap one or send your own, up to 20"
+        )
     return (
         f"<b>step {draft.emoji_step} of {draft.steps} · emoji</b>\n\n"
         "which emoji should it answer to? tap one or send your own, up to 20"
@@ -173,7 +207,8 @@ def pack_text(pack: Pack, count: int, kinds: str, not_square: int) -> str:
         f"<b>{escape(pack.title)}</b>\n\n"
         f'<a href="{pack.link}">{pack.link.removeprefix("https://")}</a>\n'
         f"{count} of 120 stickers{kinds}\n"
-        f"{shape}\n\n"
+        f"{shape}\n"
+        f"new stickers: {SHAPE_LABELS[pack.shape].lower()}\n\n"
         "<i>send me any sticker from it to edit that one</i>"
     )
 
@@ -209,6 +244,24 @@ def recreate_text(pack: OutsidePack) -> str:
     )
 
 
+def relink_text(pack: Pack, word: str, bot: str) -> str:
+    return (
+        f"<b>new link for {escape(pack.title)}</b>\n\n"
+        f"telegram can't change a link, so the stickers move to a new pack at "
+        f"t.me/addstickers/<b>{word}</b>_xxxxx_by_{bot}, and the old one is deleted. "
+        "anyone who added the old link will need the new one\n\n"
+        "<i>each sticker keeps its first emoji. keywords and a custom cover don't move</i>"
+    )
+
+
+def adding_text(pack: Pack) -> str:
+    return (
+        f"<b>adding to {escape(pack.title)}</b>\n\n"
+        f"send photos, gifs or videos one after another. each goes in as "
+        f"{SHAPE_LABELS[pack.shape].lower()}, and you pick an emoji for each"
+    )
+
+
 def square_question_text(not_square: int, total: int) -> str:
     return f"<b>{not_square} of {total} aren't square</b>\n\nmake them square while copying?"
 
@@ -223,9 +276,9 @@ def sticker_text(pack: Pack, position: int, count: int, emoji: str | None, w: in
 
 def home_kb() -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="new pack", callback_data=MenuCB(action="new"))
-    b.button(text="my packs", callback_data=MenuCB(action="packs"))
-    b.button(text="how it works", callback_data=MenuCB(action="help"))
+    b.button(text="➕ new pack", callback_data=MenuCB(action="new"))
+    b.button(text="📦 my packs", callback_data=MenuCB(action="packs"))
+    b.button(text="📖 how it works", callback_data=MenuCB(action="help"))
     b.adjust(2, 1)
     return b.as_markup()
 
@@ -236,14 +289,14 @@ def back_kb(to: str = "menu", ref: int = 0) -> InlineKeyboardMarkup:
 
 
 def back_button(to: str = "menu", ref: int = 0) -> InlineKeyboardButton:
-    return InlineKeyboardButton(text="back", callback_data=BackCB(to=to, ref=ref).pack())
+    return InlineKeyboardButton(text="⬅️ back", callback_data=BackCB(to=to, ref=ref).pack())
 
 
-def square_choice_kb() -> InlineKeyboardMarkup:
+def square_choice_kb(request: int) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="crop to fill", callback_data=SquareCB(shape="crop"))
-    b.button(text="pad and keep everything", callback_data=SquareCB(shape="fit"))
-    b.button(text="keep as they are", callback_data=SquareCB(shape="keep"))
+    b.button(text="✂️ crop to fill", callback_data=SquareCB(shape="crop", request=request))
+    b.button(text="🔲 pad and keep everything", callback_data=SquareCB(shape="fit", request=request))
+    b.button(text="👌 keep as they are", callback_data=SquareCB(shape="keep", request=request))
     b.adjust(1)
     b.row(back_button("packs"))
     return b.as_markup()
@@ -251,7 +304,7 @@ def square_choice_kb() -> InlineKeyboardMarkup:
 
 def back_home_kb() -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="menu", callback_data=MenuCB(action="home"))
+    b.button(text="🏠 menu", callback_data=MenuCB(action="home"))
     return b.as_markup()
 
 
@@ -259,29 +312,37 @@ def editor_kb(draft: Draft) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     o = draft.opts
 
-    def button(label: str, on: bool, action: str, value: str = "") -> InlineKeyboardButton:
-        text = f"✓ {label}" if on else label
-        return InlineKeyboardButton(text=text, callback_data=EditCB(action=action, value=value).pack())
+    def button(icon: str, label: str, on: bool, action: str, value: str = "") -> InlineKeyboardButton:
+        text = f"{'✅' if on else icon} {label}"
+        cb = EditCB(action=action, draft=draft.id, value=value)
+        return InlineKeyboardButton(text=text, callback_data=cb.pack())
 
     source_square = bool(draft.result) and draft.result.source_size[0] == draft.result.source_size[1]
     if source_square:
         # fit and original look exactly like square here, so they would only be noise
         active = "crop" if o.shape in ("fit", "original") else o.shape
-        b.row(*[button(SHAPE_LABELS[s], active == s, "shape", s) for s in ("crop", "circle", "rounded")])
+        b.row(
+            *[
+                button(SHAPE_ICONS[s], SHAPE_LABELS[s], active == s, "shape", s)
+                for s in ("crop", "circle", "rounded")
+            ]
+        )
     else:
-        shapes = [button(label, o.shape == s, "shape", s) for s, label in SHAPE_LABELS.items()]
+        shapes = [
+            button(SHAPE_ICONS[s], label, o.shape == s, "shape", s) for s, label in SHAPE_LABELS.items()
+        ]
         b.row(*shapes[:3])
         b.row(*shapes[3:])
     if draft.is_video and draft.result and draft.result.can_speed_up:
         b.row(
-            button("first 3 s", not o.speed_up, "timing", "trim"),
-            button("speed up", o.speed_up, "timing", "speed"),
+            button("⏱", "first 3 s", not o.speed_up, "timing", "trim"),
+            button("⏩", "speed up", o.speed_up, "timing", "speed"),
         )
     b.row(
-        InlineKeyboardButton(text="cancel", callback_data=EditCB(action="cancel").pack()),
+        InlineKeyboardButton(text="✖️ cancel", callback_data=EditCB(action="cancel", draft=draft.id).pack()),
         InlineKeyboardButton(
-            text="replace sticker" if draft.is_replacement else "next",
-            callback_data=EditCB(action="done").pack(),
+            text="🔄 replace sticker" if draft.is_replacement else "➡️ next",
+            callback_data=EditCB(action="done", draft=draft.id).pack(),
         ),
     )
     return b.as_markup()
@@ -289,28 +350,65 @@ def editor_kb(draft: Draft) -> InlineKeyboardMarkup:
 
 def cover_kb(pack: Pack) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="use the first sticker", callback_data=PackCB(action="cover_reset", pack_id=pack.id))
+    b.button(text="↩️ use the first sticker", callback_data=PackCB(action="cover_reset", pack_id=pack.id))
     b.row(back_button("pack", pack.id))
     return b.as_markup()
 
 
-def pick_pack_kb(packs: list[Pack]) -> InlineKeyboardMarkup:
+def pick_pack_kb(packs: list[Pack], draft_id: int, page: int = 0) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="a new pack", callback_data=PickCB(pack_id=0))
-    for p in packs[:40]:
-        b.button(text=p.title, callback_data=PickCB(pack_id=p.id))
-    b.adjust(1)
+    b.row(InlineKeyboardButton(text="➕ a new pack", callback_data=PickCB(pack_id=0, draft=draft_id).pack()))
+    pages = max(1, -(-len(packs) // PAGE_SIZE))
+    page = page % pages
+    for p in packs[page * PAGE_SIZE : (page + 1) * PAGE_SIZE]:
+        b.row(
+            InlineKeyboardButton(
+                text=f"📦 {p.title}", callback_data=PickCB(pack_id=p.id, draft=draft_id).pack()
+            )
+        )
+    if pages > 1:
+        b.row(
+            InlineKeyboardButton(
+                text="‹", callback_data=PickPageCB(page=(page - 1) % pages, draft=draft_id).pack()
+            ),
+            InlineKeyboardButton(
+                text=f"{page + 1} of {pages}", callback_data=PickPageCB(page=page, draft=draft_id).pack()
+            ),
+            InlineKeyboardButton(
+                text="›", callback_data=PickPageCB(page=(page + 1) % pages, draft=draft_id).pack()
+            ),
+        )
     b.row(back_button("studio"))
     return b.as_markup()
 
 
-def emoji_kb(preferred: str | None = None, back_to: str = "studio", ref: int = 0) -> InlineKeyboardMarkup:
+def _quick_emoji(preferred: str | None) -> list[str]:
+    return (([preferred] if preferred else []) + [e for e in QUICK_EMOJI if e != preferred])[:12]
+
+
+def emoji_kb(draft_id: int, preferred: str | None = None, adding: bool = False) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    picks = ([preferred] if preferred else []) + [e for e in QUICK_EMOJI if e != preferred]
-    for e in picks[:12]:
-        b.button(text=e, callback_data=EmojiCB(emoji=e))
+    for e in _quick_emoji(preferred):
+        b.button(text=e, callback_data=EmojiCB(emoji=e, draft=draft_id))
     b.adjust(6)
-    b.row(back_button(back_to, ref))
+    if adding:  # no look step happened, so offer it here, and a way to drop this one
+        b.row(
+            InlineKeyboardButton(
+                text="🎨 change look", callback_data=EditCB(action="look", draft=draft_id).pack()
+            ),
+            InlineKeyboardButton(text="⏭ skip", callback_data=EditCB(action="cancel", draft=draft_id).pack()),
+        )
+    else:
+        b.row(back_button("studio"))
+    return b.as_markup()
+
+
+def sticker_emoji_kb(pack: Pack, uid: str, preferred: str | None) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    for e in _quick_emoji(preferred):
+        b.button(text=e, callback_data=StickerEmojiCB(emoji=e, pack_id=pack.id, uid=uid))
+    b.adjust(6)
+    b.row(back_button("pack", pack.id))
     return b.as_markup()
 
 
@@ -322,11 +420,11 @@ def packs_kb(
     if elsewhere:  # tabs only matter once there is something elsewhere
         b.row(
             InlineKeyboardButton(
-                text=("✓ " if tab == "here" else "") + f"made here · {made_here}",
+                text=("✅ " if tab == "here" else "📦 ") + f"made here · {made_here}",
                 callback_data=PacksCB(tab="here").pack(),
             ),
             InlineKeyboardButton(
-                text=("✓ " if tab == "else" else "") + f"elsewhere · {elsewhere}",
+                text=("✅ " if tab == "else" else "🌍 ") + f"elsewhere · {elsewhere}",
                 callback_data=PacksCB(tab="else").pack(),
             ),
         )
@@ -337,7 +435,7 @@ def packs_kb(
             cb = PackCB(action="open", pack_id=item.id).pack()
         else:
             cb = OutsideCB(action="open", oid=item.id).pack()
-        b.row(InlineKeyboardButton(text=item.title, callback_data=cb))
+        b.row(InlineKeyboardButton(text=f"📦 {item.title}", callback_data=cb))
     if pages > 1:
         # arrows wrap around, so neither end is a dead button
         b.row(
@@ -348,10 +446,10 @@ def packs_kb(
             InlineKeyboardButton(text="›", callback_data=PacksCB(tab=tab, page=(page + 1) % pages).pack()),
         )
     b.row(
-        InlineKeyboardButton(text="new pack", callback_data=MenuCB(action="new").pack()),
-        InlineKeyboardButton(text="add existing pack", callback_data=MenuCB(action="add_pack").pack()),
+        InlineKeyboardButton(text="➕ new pack", callback_data=MenuCB(action="new").pack()),
+        InlineKeyboardButton(text="📥 add existing pack", callback_data=MenuCB(action="add_pack").pack()),
     )
-    b.row(InlineKeyboardButton(text="menu", callback_data=MenuCB(action="home").pack()))
+    b.row(InlineKeyboardButton(text="🏠 menu", callback_data=MenuCB(action="home").pack()))
     return b.as_markup()
 
 
@@ -359,22 +457,22 @@ def outside_kb(pack: OutsidePack) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     b.row(
         InlineKeyboardButton(
-            text="recreate here", callback_data=OutsideCB(action="recreate", oid=pack.id).pack()
+            text="♻️ recreate here", callback_data=OutsideCB(action="recreate", oid=pack.id).pack()
         )
     )
     b.row(
-        InlineKeyboardButton(text="open in telegram", url=pack.link),
-        InlineKeyboardButton(text="forget", callback_data=OutsideCB(action="forget", oid=pack.id).pack()),
+        InlineKeyboardButton(text="👀 view pack", url=pack.link),
+        InlineKeyboardButton(text="🗑 forget", callback_data=OutsideCB(action="forget", oid=pack.id).pack()),
     )
-    b.row(InlineKeyboardButton(text="my packs", callback_data=MenuCB(action="packs").pack()))
+    b.row(InlineKeyboardButton(text="📦 my packs", callback_data=MenuCB(action="packs").pack()))
     return b.as_markup()
 
 
 def recreate_kb(pack: OutsidePack) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="keep the name", callback_data=OutsideCB(action="keep", oid=pack.id))
-    b.button(text="new name", callback_data=OutsideCB(action="rename", oid=pack.id))
-    b.button(text="cancel", callback_data=OutsideCB(action="open", oid=pack.id))
+    b.button(text="✅ keep the name", callback_data=OutsideCB(action="keep", oid=pack.id))
+    b.button(text="✏️ new name", callback_data=OutsideCB(action="rename", oid=pack.id))
+    b.button(text="✖️ cancel", callback_data=OutsideCB(action="open", oid=pack.id))
     b.adjust(2, 1)
     return b.as_markup()
 
@@ -385,46 +483,78 @@ def pack_kb(pack: Pack, not_square: int = 0) -> InlineKeyboardMarkup:
 
     b = InlineKeyboardBuilder()
     if not_square:
-        b.row(InlineKeyboardButton(text=f"make all square · {not_square}", callback_data=cb("square")))
+        b.row(InlineKeyboardButton(text=f"⬛ make all square · {not_square}", callback_data=cb("square")))
+    shape = f"{SHAPE_ICONS[pack.shape]} shape: {SHAPE_LABELS[pack.shape].lower()}"
     b.row(
-        InlineKeyboardButton(text="add sticker", callback_data=cb("add")),
-        InlineKeyboardButton(text="rename", callback_data=cb("rename")),
+        InlineKeyboardButton(text="➕ add stickers", callback_data=cb("add")),
+        InlineKeyboardButton(text=shape, callback_data=cb("pshape")),
     )
     b.row(
-        InlineKeyboardButton(text="edit stickers", callback_data=cb("edit")),
-        InlineKeyboardButton(text="cover", callback_data=cb("cover")),
+        InlineKeyboardButton(text="✏️ rename", callback_data=cb("rename")),
+        InlineKeyboardButton(text="🛠 edit stickers", callback_data=cb("edit")),
     )
-    b.row(InlineKeyboardButton(text="delete pack", callback_data=cb("delete")))
     b.row(
-        InlineKeyboardButton(text="open in telegram", url=pack.link),
-        InlineKeyboardButton(text="my packs", callback_data=MenuCB(action="packs").pack()),
+        InlineKeyboardButton(text="🖼 cover", callback_data=cb("cover")),
+        InlineKeyboardButton(text="🔗 new link", callback_data=cb("relink")),
     )
+    b.row(InlineKeyboardButton(text="🗑 delete pack", callback_data=cb("delete")))
+    b.row(
+        InlineKeyboardButton(text="👀 view pack", url=pack.link),
+        InlineKeyboardButton(text="📦 my packs", callback_data=MenuCB(action="packs").pack()),
+    )
+    return b.as_markup()
+
+
+def shape_kb(pack: Pack) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    for shape, label in SHAPE_LABELS.items():
+        icon = "✅" if shape == pack.shape else SHAPE_ICONS[shape]
+        b.button(text=f"{icon} {label}", callback_data=ShapeCB(pack_id=pack.id, shape=shape))
+    b.adjust(3, 2)
+    b.row(back_button("pack", pack.id))
+    return b.as_markup()
+
+
+def adding_kb(pack: Pack) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text="✅ done", callback_data=PackCB(action="done_adding", pack_id=pack.id))
+    b.button(text="📦 manage pack", callback_data=PackCB(action="open", pack_id=pack.id))
+    b.adjust(2)
     return b.as_markup()
 
 
 def confirm_square_kb(pack: Pack) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="crop to fill", callback_data=PackCB(action="square_crop", pack_id=pack.id))
-    b.button(text="pad and keep everything", callback_data=PackCB(action="square_fit", pack_id=pack.id))
-    b.button(text="cancel", callback_data=PackCB(action="open", pack_id=pack.id))
+    b.button(text="✂️ crop to fill", callback_data=PackCB(action="square_crop", pack_id=pack.id))
+    b.button(text="🔲 pad and keep everything", callback_data=PackCB(action="square_fit", pack_id=pack.id))
+    b.button(text="✖️ cancel", callback_data=PackCB(action="open", pack_id=pack.id))
+    b.adjust(1)
+    return b.as_markup()
+
+
+def confirm_relink_kb(pack: Pack) -> InlineKeyboardMarkup:
+    b = InlineKeyboardBuilder()
+    b.button(text="🔗 move to a new link", callback_data=PackCB(action="relink_yes", pack_id=pack.id))
+    b.button(text="✖️ cancel", callback_data=PackCB(action="open", pack_id=pack.id))
     b.adjust(1)
     return b.as_markup()
 
 
 def confirm_delete_pack_kb(pack: Pack) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="delete it", callback_data=PackCB(action="delete_yes", pack_id=pack.id))
-    b.button(text="keep it", callback_data=PackCB(action="open", pack_id=pack.id))
+    b.button(text="🗑 delete it", callback_data=PackCB(action="delete_yes", pack_id=pack.id))
+    b.button(text="↩️ keep it", callback_data=PackCB(action="open", pack_id=pack.id))
     b.adjust(1)
     return b.as_markup()
 
 
 def added_kb(pack: Pack) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="add another", callback_data=PackCB(action="add", pack_id=pack.id))
-    b.button(text="manage pack", callback_data=PackCB(action="open", pack_id=pack.id))
-    b.button(text="open in telegram", url=pack.link)
-    b.adjust(2, 1)
+    b.button(text="➕ another sticker", callback_data=PackCB(action="add", pack_id=pack.id))
+    b.button(text="📚 another pack", callback_data=MenuCB(action="browse"))
+    b.button(text="📦 manage pack", callback_data=PackCB(action="open", pack_id=pack.id))
+    b.button(text="👀 view pack", url=pack.link)
+    b.adjust(2, 2)
     return b.as_markup()
 
 
@@ -436,36 +566,38 @@ def sticker_kb(pack: Pack, uid: str, square: bool, editable: bool) -> InlineKeyb
     b = InlineKeyboardBuilder()
     b.row(*[InlineKeyboardButton(text=t, callback_data=cb(a)) for t, a in moves])
     b.row(
-        InlineKeyboardButton(text="emoji", callback_data=cb("emoji")),
-        InlineKeyboardButton(text="keywords", callback_data=cb("keywords")),
+        InlineKeyboardButton(text="😀 emoji", callback_data=cb("emoji")),
+        InlineKeyboardButton(text="🔎 keywords", callback_data=cb("keywords")),
     )
     if editable:
-        label = "edit in studio" if square else "make square"
+        label = "🎨 edit look" if square else "⬛ make square"
         b.row(InlineKeyboardButton(text=label, callback_data=cb("studio")))
     b.row(
-        InlineKeyboardButton(text="replace", callback_data=cb("replace")),
-        InlineKeyboardButton(text="delete", callback_data=cb("delete")),
+        InlineKeyboardButton(text="🔄 replace", callback_data=cb("replace")),
+        InlineKeyboardButton(text="⬇️ download", callback_data=cb("download")),
+        InlineKeyboardButton(text="🗑 delete", callback_data=cb("delete")),
     )
     back = PackCB(action="open", pack_id=pack.id).pack()
-    b.row(InlineKeyboardButton(text="back to pack", callback_data=back))
+    b.row(InlineKeyboardButton(text="📦 back to pack", callback_data=back))
     return b.as_markup()
 
 
 def confirm_delete_sticker_kb(pack: Pack, uid: str) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="delete", callback_data=StickerCB(action="delete_yes", pack_id=pack.id, uid=uid))
-    b.button(text="cancel", callback_data=PackCB(action="open", pack_id=pack.id))
+    b.button(text="🗑 delete", callback_data=StickerCB(action="delete_yes", pack_id=pack.id, uid=uid))
+    b.button(text="✖️ cancel", callback_data=PackCB(action="open", pack_id=pack.id))
     b.adjust(2)
     return b.as_markup()
 
 
 def foreign_kb(uid: str, square: bool, editable: bool, has_pack: bool) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
-    b.button(text="copy as is", callback_data=ForeignCB(action="copy", uid=uid))
+    b.button(text="➕ copy as is", callback_data=ForeignCB(action="copy", uid=uid))
     if editable:
-        label = "edit and copy" if square else "make square and copy"
+        label = "🎨 edit and copy" if square else "⬛ make square and copy"
         b.button(text=label, callback_data=ForeignCB(action="studio", uid=uid))
     if has_pack:
-        b.button(text="add the whole pack", callback_data=ForeignCB(action="save", uid=uid))
+        b.button(text="📥 add the whole pack", callback_data=ForeignCB(action="save", uid=uid))
+    b.button(text="⬇️ download", callback_data=ForeignCB(action="download", uid=uid))
     b.adjust(1)
     return b.as_markup()

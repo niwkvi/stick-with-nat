@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import asyncio
+import itertools
+import time
 from dataclasses import dataclass, field
 
 from .media import EditOptions, RenderResult, render_static, render_video
@@ -10,6 +12,8 @@ from .media import EditOptions, RenderResult, render_static, render_video
 MAX_DRAFTS = 200
 # sources are up to 20 MB each, so the byte budget is what keeps a small VM alive
 MAX_DRAFT_BYTES = 300 * 1024 * 1024
+# start from the clock, so buttons left from before a restart never match a new draft
+_draft_ids = itertools.count(time.time_ns() // 1_000_000)
 
 
 @dataclass
@@ -21,7 +25,7 @@ class Draft:
     # copy of an existing sticker: its file_id is reused, nothing is rendered
     copy_file_id: str | None = None
     copy_format: str = "static"
-    copy_emoji: str | None = None
+    emoji_hint: str | None = None  # the source sticker's emoji, offered first
     # {"mode": "add", "pack_id": 1} or
     # {"mode": "replace", "pack_id": 1, "old": file_id, "emoji": "😀", "position": 3}
     target: dict | None = None
@@ -30,8 +34,14 @@ class Draft:
     # the flow is look -> emoji -> pack; the pack step is skipped when it's already known
     pack_known: bool = False
     emojis: list[str] | None = None
+    adding_title: str | None = None  # set in adding mode: the look step is skipped, the pack is known
+    source_msg_id: int | None = None  # the user's photo, so the result can answer it
+    # packs that refused this sticker (e.g. full), left out when offering others
+    excluded_packs: set[int] = field(default_factory=set)
     # serializes renders and uploads, so double taps can't add a sticker twice
     lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    # put into the emoji and pack buttons: a button left under an earlier sticker must not act on this one
+    id: int = field(default_factory=lambda: next(_draft_ids))
 
     @property
     def is_copy(self) -> bool:
@@ -63,6 +73,8 @@ class Draft:
 class DraftStore:
     def __init__(self, max_parallel_jobs: int) -> None:
         self._drafts: dict[int, Draft] = {}
+        # conversions in flight: a draft may only be stored by the latest one that wasn't cancelled
+        self._pending: dict[int, int] = {}
         self._jobs = asyncio.Semaphore(max_parallel_jobs)
 
     def get(self, user_id: int) -> Draft | None:
@@ -80,6 +92,20 @@ class DraftStore:
 
     def drop(self, user_id: int) -> None:
         self._drafts.pop(user_id, None)
+        self._pending.pop(user_id, None)
+
+    def begin(self, user_id: int) -> int:
+        """Register a conversion; a later begin() or drop() makes this one stale."""
+        token = next(_draft_ids)
+        self._pending[user_id] = token
+        return token
+
+    def claim(self, user_id: int, token: int) -> bool:
+        """True if this conversion is still the one the user is waiting for."""
+        if self._pending.get(user_id) != token:
+            return False
+        del self._pending[user_id]
+        return True
 
     async def convert(self, source: bytes, is_video: bool, opts: EditOptions) -> RenderResult:
         """Convert media with a global limit on parallel jobs, since ffmpeg is CPU-heavy."""

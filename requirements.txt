@@ -35,6 +35,10 @@ multidict==7.2.1
     #   aiohttp
     #   yarl
 pillow==13.0.0
+    # via
+    #   pillow-heif
+    #   stickers-bot
+pillow-heif==1.8.1
     # via stickers-bot
 propcache==0.5.4
     # via

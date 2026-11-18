@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import random
 import re
 import string
@@ -11,12 +12,20 @@ from html import escape
 
 import emoji as emoji_lib
 from aiogram import Bot
-from aiogram.exceptions import TelegramBadRequest, TelegramRetryAfter
+from aiogram.exceptions import (
+    TelegramAPIError,
+    TelegramBadRequest,
+    TelegramNetworkError,
+    TelegramRetryAfter,
+    TelegramServerError,
+)
 from aiogram.types import BufferedInputFile, InputSticker, Sticker, StickerSet
 
 from .drafts import Draft
+from .media import sticker_as_png
 
 MAX_STICKERS = 120  # per regular set
+RETRY_DELAYS = (1.0, 3.0)  # seconds to wait before retrying after a dropped connection
 COPY_EXT = {"static": "webp", "video": "webm", "animated": "tgs"}
 
 ERRORS = {
@@ -41,6 +50,8 @@ def explain(exc: Exception) -> str:
     for key, human in ERRORS.items():
         if key.lower() in text.lower():
             return human
+    if isinstance(exc, (TelegramNetworkError, TelegramServerError)):
+        return "the connection to telegram dropped"
     return f"telegram said: {escape(text[:200])}"
 
 
@@ -56,12 +67,30 @@ def full_name(short: str, bot_username: str) -> str:
     return f"{short}_by_{bot_username}"
 
 
-def slugify(title: str) -> str:
-    """Turn a pack title into a link name: "My Cats!" -> "my_cats".
+# links allow latin letters only, so cyrillic titles are transliterated instead of dropped
+_CYRILLIC = str.maketrans("абвгдеёзийклмнопрстуфыэіґ", "abvgdeeziiklmnoprstufyeig", "ъь") | str.maketrans(
+    {
+        "ж": "zh",
+        "х": "kh",
+        "ц": "ts",
+        "ч": "ch",
+        "ш": "sh",
+        "щ": "shch",
+        "ю": "yu",
+        "я": "ya",
+        "ї": "yi",
+        "є": "ye",
+    }
+)
 
-    Returns "" when the title has no latin letters or digits.
+
+def slugify(title: str) -> str:
+    """Turn a pack title into a link name: "My Cats!" -> "my_cats", "котокот" -> "kotokot".
+
+    Returns "" when nothing usable is left (e.g. a title made only of emoji).
     """
-    slug = re.sub(r"_+", "_", re.sub(r"[^a-z0-9]+", "_", title.lower())).strip("_")
+    latin = title.lower().translate(_CYRILLIC)
+    slug = re.sub(r"_+", "_", re.sub(r"[^a-z0-9]+", "_", latin)).strip("_")
     if slug and not slug[0].isalpha():
         slug = f"pack_{slug}"  # link names must start with a letter
     # 20 + "_" + 5 random chars leaves room for "_by_" and the longest bot username
@@ -97,23 +126,34 @@ def sticker_format(st: Sticker) -> str:
     return "video" if st.is_video else "animated" if st.is_animated else "static"
 
 
-async def flood_safe(call: Callable[[], Awaitable[object]]) -> None:
-    """Run a Telegram call, waiting once if flood control asks to slow down."""
-    try:
-        await call()
-    except TelegramRetryAfter as exc:
-        await asyncio.sleep(exc.retry_after)
-        await call()
+async def resilient(call: Callable[[], Awaitable[object]]) -> None:
+    """Run a Telegram call, riding out flood control and brief network or server failures.
+
+    Retrying is safe for adding stickers: Telegram ignores a sticker that is already in the set.
+    """
+    attempts = len(RETRY_DELAYS) + 1
+    for attempt in range(attempts):
+        try:
+            await call()
+            return
+        except TelegramRetryAfter as exc:
+            if attempt == attempts - 1:
+                raise
+            await asyncio.sleep(exc.retry_after)
+        except (TelegramNetworkError, TelegramServerError):
+            if attempt == attempts - 1:
+                raise
+            await asyncio.sleep(RETRY_DELAYS[attempt])
 
 
 async def add_existing(bot: Bot, file_id: str, fmt: str, emojis: list[str], call: StickerCall) -> None:
     """Run `call` with an existing sticker, re-uploading it if Telegram won't reuse its file_id."""
     try:
-        await flood_safe(lambda: call(InputSticker(sticker=file_id, format=fmt, emoji_list=emojis)))
+        await resilient(lambda: call(InputSticker(sticker=file_id, format=fmt, emoji_list=emojis)))
     except TelegramBadRequest:
         data = (await bot.download(file_id)).read()
         upload = BufferedInputFile(data, f"sticker.{COPY_EXT[fmt]}")
-        await flood_safe(lambda: call(InputSticker(sticker=upload, format=fmt, emoji_list=emojis)))
+        await resilient(lambda: call(InputSticker(sticker=upload, format=fmt, emoji_list=emojis)))
 
 
 async def with_copy_fallback(bot: Bot, draft: Draft, emojis: list[str], call: StickerCall) -> None:
@@ -152,7 +192,7 @@ async def copy_pack(
             await add_existing(bot, st.file_id, fmt, emojis, call)
             return
         upload = BufferedInputFile(data, f"sticker.{COPY_EXT[fmt]}")
-        await flood_safe(lambda: call(InputSticker(sticker=upload, format=fmt, emoji_list=emojis)))
+        await resilient(lambda: call(InputSticker(sticker=upload, format=fmt, emoji_list=emojis)))
 
     first, *rest = stickers
     await add(
@@ -162,14 +202,30 @@ async def copy_pack(
         ),
     )
     refused = 0
-    for i, st in enumerate(rest, 2):
-        try:
-            await add(st, lambda s: bot.add_sticker_to_set(user_id=user_id, name=name, sticker=s))
-        except TelegramBadRequest:
-            refused += 1
-        if i % 10 == 0:
-            await progress(i, len(stickers))
+    try:
+        for i, st in enumerate(rest, 2):
+            try:
+                await add(st, lambda s: bot.add_sticker_to_set(user_id=user_id, name=name, sticker=s))
+            except TelegramBadRequest:
+                refused += 1
+            if i % 10 == 0:
+                await progress(i, len(stickers))
+    except BaseException:
+        # all or nothing: a half-filled copy would be left in telegram, invisible to the bot
+        with contextlib.suppress(TelegramAPIError):
+            await bot.delete_sticker_set(name)
+        raise
     return len(stickers) - refused, refused
+
+
+async def send_sticker_file(bot: Bot, chat_id: int, file_id: str, fmt: str) -> None:
+    """Send a sticker back as a file: PNG for a still one, WEBM or TGS for the others."""
+    data = (await bot.download(file_id)).read()
+    if fmt == "static":
+        data, name = await asyncio.to_thread(sticker_as_png, data), "sticker.png"
+    else:
+        name = f"sticker.{COPY_EXT[fmt]}"
+    await bot.send_document(chat_id, BufferedInputFile(data, name))
 
 
 def find_sticker(sticker_set: StickerSet, uid: str) -> tuple[int, Sticker] | None:

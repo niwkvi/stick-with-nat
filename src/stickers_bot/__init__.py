@@ -24,12 +24,12 @@ COMMANDS = [
     BotCommand(command="help", description="how it works"),
     BotCommand(command="cancel", description="never mind"),
 ]
-# the profile description is plain text: Telegram renders no bold there, so the name gets its own line
-DESCRIPTION = (
-    "♡ stick with nat\n\n"
-    "photos, gifs and videos, turned into stickers\n\n"
-    "square, fit or round. create, edit and organise your packs\n\n"
-    "some things are better said with stickers"
+# shown under the description picture (set in @BotFather), which already carries the name and tagline
+DESCRIPTION = "\n\n".join(
+    (
+        "square, fit or round. create, edit and organise your packs",
+        "some things are better said with stickers",
+    )
 )
 SHORT_DESCRIPTION = "photos, gifs and videos, turned into stickers"
 
