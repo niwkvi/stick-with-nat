@@ -6,6 +6,7 @@ import asyncio
 import io
 import itertools
 import re
+import subprocess
 from collections.abc import Awaitable, Callable
 from datetime import datetime
 from pathlib import Path
@@ -37,7 +38,7 @@ from PIL import Image
 from stickers_bot import build_dispatcher, service
 from stickers_bot.db import Database
 from stickers_bot.drafts import DraftStore
-from stickers_bot.media import ConversionError
+from stickers_bot.media import FFMPEG, ConversionError
 
 BOT_USER = User(id=1, is_bot=True, first_name="Studio", username="studio_test_bot")
 ids = itertools.count(100)
@@ -142,15 +143,21 @@ class FakeTelegram(BaseSession):
                 )
                 return reply.as_(bot)  # like the real session, so reply.edit_text() works
             case "GetFile":
-                return File(file_id=method.file_id, file_unique_id="x", file_path="photos/x.jpg")
+                return File(file_id=method.file_id, file_unique_id="x", file_path=f"files/{method.file_id}")
         return True
 
     async def close(self) -> None:
         pass
 
-    async def stream_content(self, *args, **kwargs):
+    async def stream_content(self, url: str = "", *args, **kwargs):
+        """A known still sticker downloads as an opaque picture of its size; anything else as a photo."""
+        file_id = url.rsplit("/", 1)[-1]
+        known = [x for st in self.sets.values() for x in st.stickers if x.file_id == file_id]
         buf = io.BytesIO()
-        Image.new("RGB", (900, 600), (30, 140, 220)).save(buf, "JPEG")
+        if known and not (known[0].is_video or known[0].is_animated):
+            Image.new("RGBA", (known[0].width, known[0].height), (220, 90, 60, 255)).save(buf, "WEBP")
+        else:
+            Image.new("RGB", (900, 600), (30, 140, 220)).save(buf, "JPEG")
         yield buf.getvalue()
 
     def count(self, name: str) -> int:
@@ -278,6 +285,32 @@ def test_create_pack_add_and_edit_stickers(h: Harness) -> None:
         await h.feed(callback(user, f"pk:rename:{pack.id}"))
         await h.feed(message(user, text="/cancel"))  # commands win over the "waiting for title" state
         assert h.tg.count("SetStickerSetTitle") == 0
+
+    h.run(scenario)
+
+
+def test_transparent_margins_dont_count_as_square(h: Harness, monkeypatch: pytest.MonkeyPatch) -> None:
+    """A 512x512 sticker that is a wide picture with clear bands above and below looks wide in chats."""
+    user = new_user()
+
+    async def padded(*args, **kwargs):
+        canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+        canvas.paste(Image.new("RGBA", (512, 401), (220, 90, 60, 255)), (0, 55))
+        buf = io.BytesIO()
+        canvas.save(buf, "WEBP")
+        yield buf.getvalue()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user)
+        pack = await h.db.get_pack(name, user.id)
+        monkeypatch.setattr(h.tg, "stream_content", padded)
+        await h.feed(message(user, sticker=h.tg.sets[name].stickers[0]))
+        shown = h.tg.last("SendMessage")
+        assert "512×401" in shown.text and "not square" in shown.text
+        assert "make square" in labels(shown)
+
+        await h.feed(callback(user, f"pk:open:{pack.id}"))
+        assert "make all square · 1" in labels(h.tg.last("EditMessageText"))
 
     h.run(scenario)
 
@@ -1398,6 +1431,32 @@ def test_adding_mode_takes_photo_after_photo_until_done(h: Harness) -> None:
         await h.feed(button(h, user, "done")())
         await h.feed(message(user, photo=photo()))  # mode off: the look step is back
         assert "step 1 of 3" in h.tg.last("SendMessage").text.lower()
+
+    h.run(scenario)
+
+
+@pytest.mark.parametrize(("frames", "uploaded"), [(1, "static"), (30, "video")])
+def test_a_one_frame_video_sticker_is_copied_as_a_picture(
+    h: Harness, monkeypatch: pytest.MonkeyPatch, tmp_path: Path, frames: int, uploaded: str
+) -> None:
+    owner, user = new_user(), new_user()
+    clip = tmp_path / "clip.webm"
+    lavfi = ["-f", "lavfi", "-i", "color=red:s=512x512:r=30", "-c:v", "libvpx-vp9", "-frames:v", str(frames)]
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", *lavfi, str(clip)], check=True)
+
+    async def webm(*args, **kwargs):
+        yield clip.read_bytes()
+
+    async def scenario() -> None:
+        mine = await h.db.get_pack(await h.make_pack(user), user.id)
+        other = h.tg.sets[await h.make_pack(owner)]
+        other.stickers[0] = h.tg.sticker("video", "🤨", other.name)
+        monkeypatch.setattr(h.tg, "stream_content", webm)
+        await h.feed(message(user, sticker=other.stickers[0]))
+        await h.feed(callback(user, f"f:copy:{other.stickers[0].file_unique_id}"))
+        await h.feed(button(h, user, "🤨")())
+        await h.feed(button(h, user, mine.title)())
+        assert h.tg.last("AddStickerToSet").sticker.format == uploaded
 
     h.run(scenario)
 

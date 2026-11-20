@@ -18,12 +18,15 @@ from aiogram.types import CallbackQuery, Message
 from .. import ui
 from ..db import Database, OutsidePack
 from ..drafts import Draft, DraftStore
+from ..media import looks_square
 from ..service import (
     describe_formats,
     explain,
     new_set_name,
+    not_square,
     send_sticker_file,
     sticker_format,
+    visible_sizes,
 )
 from ..states import Flow
 from .packs import render_pack, show_sticker_menu, start_recreate
@@ -84,10 +87,11 @@ async def on_sticker(message: Message, bot: Bot, state: FSMContext, db: Database
         "set": st.set_name,
     }
     await state.update_data(foreign=foreign)
-    text = f"not one of yours, but it can be\n{ui.size_badge(st.width, st.height)}"
+    ((w, h),) = await visible_sizes(bot, [st])
+    text = f"not one of yours, but it can be\n{ui.size_badge(w, h)}"
     kb = ui.foreign_kb(
         st.file_unique_id,
-        square=st.width == st.height,
+        square=looks_square(w, h),
         editable=not st.is_animated,
         has_pack=bool(st.set_name),
     )
@@ -150,8 +154,8 @@ async def render_outside(
         await message.answer(f"<b>{escape(outside.title)}</b> no longer exists, so i took it off your list")
         return
     stickers = sticker_set.stickers
-    not_square = sum(1 for s in stickers if s.width != s.height and not s.is_animated)
-    text = ui.outside_text(outside, len(stickers), describe_formats(sticker_set), not_square)
+    odd = sum(await not_square(bot, stickers))
+    text = ui.outside_text(outside, len(stickers), describe_formats(sticker_set), odd)
     kb = ui.outside_kb(outside)
     if edit:
         with contextlib.suppress(TelegramBadRequest):

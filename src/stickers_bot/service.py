@@ -22,7 +22,15 @@ from aiogram.exceptions import (
 from aiogram.types import BufferedInputFile, InputSticker, Sticker, StickerSet
 
 from .drafts import Draft
-from .media import sticker_as_png
+from .media import (
+    ConversionError,
+    EditOptions,
+    looks_square,
+    render_static,
+    single_frame,
+    sticker_as_png,
+    visible_size,
+)
 
 MAX_STICKERS = 120  # per regular set
 RETRY_DELAYS = (1.0, 3.0)  # seconds to wait before retrying after a dropped connection
@@ -122,6 +130,43 @@ async def name_is_free(bot: Bot, name: str) -> bool:
 StickerCall = Callable[[InputSticker], Awaitable[object]]
 
 
+_visible: dict[str, tuple[int, int]] = {}  # file_unique_id -> visible size; a file never changes
+MAX_REMEMBERED_SIZES = 50_000
+PARALLEL_DOWNLOADS = 8
+
+
+async def visible_sizes(bot: Bot, stickers: list[Sticker]) -> list[tuple[int, int]]:
+    """What each sticker shows, without transparent margins. Still stickers are downloaded once.
+
+    Video and animated stickers report their frame size.
+    """
+    gate = asyncio.Semaphore(PARALLEL_DOWNLOADS)
+
+    async def one(st: Sticker) -> tuple[int, int]:
+        if st.is_video or st.is_animated:
+            return st.width, st.height
+        if (known := _visible.get(st.file_unique_id)) is not None:
+            return known
+        async with gate:
+            try:
+                data = (await bot.download(st.file_id)).read()
+                size = await asyncio.to_thread(visible_size, data)
+            except (TelegramAPIError, ConversionError):
+                return st.width, st.height  # not remembered, so the next look tries again
+        if len(_visible) >= MAX_REMEMBERED_SIZES:
+            _visible.clear()
+        _visible[st.file_unique_id] = size
+        return size
+
+    return list(await asyncio.gather(*(one(st) for st in stickers)))
+
+
+async def not_square(bot: Bot, stickers: list[Sticker]) -> list[bool]:
+    """For each sticker: does it look non-square? Animated ones are vector and never count."""
+    sizes = await visible_sizes(bot, stickers)
+    return [not st.is_animated and not looks_square(*size) for st, size in zip(stickers, sizes, strict=True)]
+
+
 def sticker_format(st: Sticker) -> str:
     return "video" if st.is_video else "animated" if st.is_animated else "static"
 
@@ -159,6 +204,20 @@ async def add_existing(bot: Bot, file_id: str, fmt: str, emojis: list[str], call
 async def with_copy_fallback(bot: Bot, draft: Draft, emojis: list[str], call: StickerCall) -> None:
     """Run `call` with the draft's sticker: a fresh render or a copy of an existing one."""
     if draft.copy_file_id:
+        if draft.copy_format == "video":
+            # a one-frame video sticker is really a picture: copy it as one
+            data = (await bot.download(draft.copy_file_id)).read()
+            try:
+                still = await single_frame(data)
+            except ConversionError:
+                still = None  # unreadable here: let Telegram copy it as it is
+            if still:
+                webp = (await asyncio.to_thread(render_static, still, EditOptions(shape="original"))).data
+                upload = BufferedInputFile(webp, "sticker.webp")
+                await resilient(
+                    lambda: call(InputSticker(sticker=upload, format="static", emoji_list=emojis))
+                )
+                return
         await add_existing(bot, draft.copy_file_id, draft.copy_format, emojis, call)
         return
     assert draft.result is not None

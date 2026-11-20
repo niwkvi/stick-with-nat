@@ -20,6 +20,7 @@ from stickers_bot.media import (
     compute_layout,
     render_static,
     render_video,
+    single_frame,
 )
 from stickers_bot.service import auto_short_name, full_name, slugify
 
@@ -155,6 +156,33 @@ def test_video_keeps_its_own_transparency(tmp_path) -> None:
     subprocess.run([*decode, str(frame)], check=True)
     rgba = Image.open(frame).convert("RGBA")
     assert rgba.getpixel((100, 256))[3] == 0 and rgba.getpixel((400, 256))[3] == 255
+
+
+def test_a_one_frame_video_is_a_picture(tmp_path) -> None:
+    left_clear = "color=red:s=512x512,format=rgba,geq=r='255':g='0':b='0':a='if(lt(X,256),0,255)'"
+    encode = ["-f", "lavfi", "-i", left_clear, "-c:v", "libvpx-vp9", "-pix_fmt", "yuva420p"]
+    one, many = tmp_path / "one.webm", tmp_path / "many.webm"
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", *encode, "-frames:v", "1", str(one)], check=True)
+    subprocess.run([FFMPEG, "-y", "-loglevel", "error", *encode, "-t", "1", str(many)], check=True)
+
+    still = asyncio.run(single_frame(one.read_bytes()))
+    assert still is not None
+    rgba = Image.open(io.BytesIO(still)).convert("RGBA")
+    assert rgba.size == (512, 512)
+    assert rgba.getpixel((100, 256))[3] == 0 and rgba.getpixel((400, 256))[3] == 255
+    assert asyncio.run(single_frame(many.read_bytes())) is None
+
+
+def test_square_fills_the_square_even_from_a_padded_sticker() -> None:
+    canvas = Image.new("RGBA", (512, 512), (0, 0, 0, 0))
+    canvas.paste(Image.new("RGBA", (512, 401), (220, 90, 60, 255)), (0, 55))
+    buf = io.BytesIO()
+    canvas.save(buf, "WEBP")
+    assert media.visible_size(buf.getvalue()) == (512, 401)
+
+    result = render_static(buf.getvalue(), EditOptions(shape="crop"))
+    out = Image.open(io.BytesIO(result.data)).convert("RGBA")
+    assert out.size == (512, 512) and out.getchannel("A").getextrema() == (255, 255)
 
 
 def test_heic_photos_open() -> None:

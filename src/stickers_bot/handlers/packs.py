@@ -21,7 +21,7 @@ from aiogram.types import (
 from .. import ui
 from ..db import Database, Pack
 from ..drafts import DraftStore
-from ..media import ConversionError, EditOptions, render_cover, render_cover_video
+from ..media import ConversionError, EditOptions, looks_square, render_cover, render_cover_video
 from ..service import (
     copy_pack,
     describe_formats,
@@ -29,11 +29,13 @@ from ..service import (
     find_sticker,
     is_single_emoji,
     new_set_name,
+    not_square,
     parse_emojis,
     resilient,
     send_sticker_file,
     slugify,
     sticker_format,
+    visible_sizes,
 )
 from ..states import Flow
 from .studio import finalize, open_in_studio
@@ -110,9 +112,9 @@ async def render_pack(message: Message, bot: Bot, db: Database, pack: Pack, edit
     if sticker_set.title != pack.title:
         await db.rename_pack(pack.name, sticker_set.title)
         pack.title = sticker_set.title
-    not_square = sum(1 for s in sticker_set.stickers if s.width != s.height and not s.is_animated)
-    text = ui.pack_text(pack, len(sticker_set.stickers), describe_formats(sticker_set), not_square)
-    kb = ui.pack_kb(pack, not_square)
+    odd = sum(await not_square(bot, sticker_set.stickers))
+    text = ui.pack_text(pack, len(sticker_set.stickers), describe_formats(sticker_set), odd)
+    kb = ui.pack_kb(pack, odd)
     if edit:
         with contextlib.suppress(TelegramBadRequest):
             await message.edit_text(text, reply_markup=kb)
@@ -235,9 +237,8 @@ async def _square_stickers(
     panel: Message, bot: Bot, db: Database, pack: Pack, user_id: int, shape: str, drafts: DraftStore
 ) -> None:
     sticker_set = await bot.get_sticker_set(pack.name)
-    todo = [
-        (pos, s) for pos, s in enumerate(sticker_set.stickers) if s.width != s.height and not s.is_animated
-    ]
+    flags = await not_square(bot, sticker_set.stickers)
+    todo = [(pos, s) for (pos, s), odd in zip(enumerate(sticker_set.stickers), flags, strict=True) if odd]
     replaced: list[int] = []  # positions; replaceStickerInSet keeps them, while file_ids change
     failed = 0
     for i, (pos, st) in enumerate(todo, 1):
@@ -296,8 +297,8 @@ async def start_recreate(
         await message.answer(explain(exc))
         return
     stickers = source.stickers[:120]
-    not_square = sum(1 for s in stickers if s.width != s.height and not s.is_animated)
-    if not not_square:
+    odd = sum(await not_square(bot, stickers))
+    if not odd:
         await recreate_here(message, bot, db, drafts, user_id, source_name, name, title, shape=None)
         return
     request = next(_recreate_requests)
@@ -305,7 +306,7 @@ async def start_recreate(
         recreate={"request": request, "source": source_name, "name": name, "title": title}
     )
     await message.answer(
-        ui.square_question_text(not_square, len(stickers)), reply_markup=ui.square_choice_kb(request)
+        ui.square_question_text(odd, len(stickers)), reply_markup=ui.square_choice_kb(request)
     )
 
 
@@ -420,10 +421,13 @@ async def recreate_here(
                 await status.edit_text(f"copying… {done} of {total}")
 
         squared = 0
+        stickers = source.stickers[:120]
+        flags = await not_square(bot, stickers) if shape else [False] * len(stickers)
+        odd = {st.file_unique_id for st, flag in zip(stickers, flags, strict=True) if flag}
 
         async def squared_version(st: Sticker) -> bytes | None:
             nonlocal squared
-            if not shape or st.width == st.height or st.is_animated:
+            if st.file_unique_id not in odd:
                 return None
             try:
                 data = (await bot.download(st.file_id)).read()
@@ -565,8 +569,9 @@ async def show_sticker_menu(
         await message.answer("this sticker isn't in the pack anymore")
         return
     pos, st = found
-    text = ui.sticker_text(pack, pos, len(sticker_set.stickers), st.emoji, st.width, st.height)
-    kb = ui.sticker_kb(pack, uid, square=st.width == st.height, editable=not st.is_animated)
+    ((w, h),) = await visible_sizes(bot, [st])
+    text = ui.sticker_text(pack, pos, len(sticker_set.stickers), st.emoji, w, h)
+    kb = ui.sticker_kb(pack, uid, square=looks_square(w, h), editable=not st.is_animated)
     if edit:
         with contextlib.suppress(TelegramBadRequest):
             await message.edit_text(text, reply_markup=kb)

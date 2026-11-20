@@ -154,6 +154,25 @@ def _open_image(data: bytes) -> Image.Image:
         raise ConversionError("i couldn't open this image") from exc
 
 
+ALPHA_FLOOR = 8  # alpha at or below this is "nothing there" (lossy WEBP leaves faint noise)
+
+
+def visible_box(im: Image.Image) -> tuple[int, int, int, int]:
+    """The part of an RGBA image that isn't transparent margin; the whole image if it's all clear."""
+    box = im.getchannel("A").point(lambda a: 255 if a > ALPHA_FLOOR else 0).getbbox()
+    return box or (0, 0, im.width, im.height)
+
+
+def visible_size(data: bytes) -> tuple[int, int]:
+    """Size of what a still sticker actually shows: Telegram doesn't draw transparent margins."""
+    left, top, right, bottom = visible_box(_open_image(data))
+    return right - left, bottom - top
+
+
+def looks_square(width: int, height: int) -> bool:
+    return abs(width - height) <= 0.02 * max(width, height)  # a few pixels of anti-aliasing aside
+
+
 def sticker_as_png(data: bytes) -> bytes:
     """A still sticker (WEBP) as PNG, which any app or gallery can save."""
     buf = io.BytesIO()
@@ -176,6 +195,9 @@ def has_transparency(data: bytes) -> bool:
 
 def render_static(data: bytes, opts: EditOptions) -> RenderResult:
     src = _open_image(data)
+    # transparent margins carry nothing: without them "square" fills the square instead of keeping a
+    # padded strip, and a padded sticker can be made square at all
+    src = src.crop(visible_box(src))
 
     lay = compute_layout(src.width, src.height, opts)
     if lay.square_crop:
@@ -284,6 +306,24 @@ async def probe_video(path: Path) -> MediaInfo:
     duration = int(d.group(1)) * 3600 + int(d.group(2)) * 60 + float(d.group(3)) if d else None
     codec = re.search(r"Video: (\w+)", err)
     return MediaInfo(w, h, duration, codec.group(1) if codec else "")
+
+
+async def single_frame(data: bytes) -> bytes | None:
+    """A video that is really one picture (a one-frame GIF or video sticker), as a PNG; else None."""
+    with tempfile.TemporaryDirectory(prefix="one_") as tmp:
+        src, out = Path(tmp) / "src.bin", Path(tmp) / "frame.png"
+        src.write_bytes(data)
+        info = await probe_video(src)
+        # copying packets counts frames without decoding them
+        _, err = await _run(
+            FFMPEG, "-hide_banner", "-i", str(src), "-map", "0:v:0", "-c", "copy", "-f", "null", "-"
+        )
+        counts = re.findall(r"frame=\s*(\d+)", err)
+        if not counts or int(counts[-1]) != 1:
+            return None
+        decoder = ["-c:v", "libvpx-vp9"] if info.codec == "vp9" else []  # keeps alpha
+        await _run(FFMPEG, "-hide_banner", "-y", *decoder, "-i", str(src), "-frames:v", "1", str(out))
+        return out.read_bytes() if out.exists() else None
 
 
 async def render_video(data: bytes, opts: EditOptions) -> RenderResult:

@@ -17,7 +17,7 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 from .db import OutsidePack, Pack
 from .drafts import Draft
-from .media import aspect_label
+from .media import aspect_label, looks_square
 
 PAGE_SIZE = 8  # packs per page in /packs
 
@@ -112,7 +112,7 @@ class BackCB(CallbackData, prefix="b"):
 
 
 def size_badge(w: int, h: int) -> str:
-    if w == h:
+    if looks_square(w, h):
         return f"<b>{w}×{h}</b> · square"
     return f"<b>{w}×{h}</b> · not square ({aspect_label(w, h)})"
 
@@ -569,12 +569,14 @@ def sticker_kb(pack: Pack, uid: str, square: bool, editable: bool) -> InlineKeyb
         InlineKeyboardButton(text="😀 emoji", callback_data=cb("emoji")),
         InlineKeyboardButton(text="🔎 keywords", callback_data=cb("keywords")),
     )
-    if editable:
-        label = "🎨 edit look" if square else "⬛ make square"
-        b.row(InlineKeyboardButton(text=label, callback_data=cb("studio")))
+    # two per row: three don't fit on a phone ("⬇️ download" turned into "⬇️ ...load")
+    look = "🎨 edit look" if square else "⬛ make square"
+    b.row(
+        *([InlineKeyboardButton(text=look, callback_data=cb("studio"))] if editable else []),
+        InlineKeyboardButton(text="⬇️ download", callback_data=cb("download")),
+    )
     b.row(
         InlineKeyboardButton(text="🔄 replace", callback_data=cb("replace")),
-        InlineKeyboardButton(text="⬇️ download", callback_data=cb("download")),
         InlineKeyboardButton(text="🗑 delete", callback_data=cb("delete")),
     )
     back = PackCB(action="open", pack_id=pack.id).pack()

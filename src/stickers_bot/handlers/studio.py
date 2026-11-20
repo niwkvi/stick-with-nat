@@ -17,7 +17,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, Message, ReplyParame
 from .. import ui
 from ..db import Database, Pack
 from ..drafts import Draft, DraftStore
-from ..media import ConversionError, EditOptions, animated_source, has_transparency
+from ..media import ConversionError, EditOptions, animated_source, has_transparency, single_frame
 from ..service import explain, is_single_emoji, parse_emojis, with_copy_fallback
 from ..states import Flow
 
@@ -128,6 +128,8 @@ async def open_in_studio(
             animation = await asyncio.to_thread(animated_source, source)
             if animation:
                 source, is_video = animation, True
+        if is_video and (still := await single_frame(source)):
+            source, is_video = still, False
         draft = Draft(
             source=source, is_video=is_video, target=target, pack_known=pack_known,
             adding_title=adding_title, source_msg_id=source_msg_id, emoji_hint=emoji_hint,
