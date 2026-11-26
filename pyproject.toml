@@ -9,6 +9,7 @@ authors = [
 requires-python = ">=3.11"
 dependencies = [
     "aiogram>=3.32.0",
+    "asyncpg>=0.31.0",
     "aiosqlite>=0.22.1",
     "emoji>=2.16.0",
     "imageio-ffmpeg>=0.8.1",

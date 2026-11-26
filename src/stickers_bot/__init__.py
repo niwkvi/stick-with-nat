@@ -76,7 +76,7 @@ async def serve_health(port: int) -> web.AppRunner:
 async def run() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     config = load_config()
-    db = Database(config.db_path)
+    db = Database(config.database)
     await db.init()
 
     dp = build_dispatcher(db, DraftStore(config.max_parallel_jobs))

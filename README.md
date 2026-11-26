@@ -53,6 +53,8 @@ A system ffmpeg isn't needed locally, because `imageio-ffmpeg` bundles one with 
 
 The bot needs to stay on, have a persistent disk for `data/stickers.db`, and enough CPU for ffmpeg. `MAX_PARALLEL_JOBS` limits parallel conversions: 1 for a 1 GB machine, 3 for a larger one.
 
+The pack list lives in SQLite at `DB_PATH`. On a host without a persistent disk, set `DATABASE_URL` to a Postgres database (Neon's free tier works) and the bot keeps it there instead.
+
 If `PORT` is set, the bot also serves a one-line status page on it, for hosts that only run web services (e.g. Render).
 
 ### On a Linux server (Ubuntu)

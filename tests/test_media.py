@@ -239,3 +239,11 @@ def test_health_page_answers_on_the_given_port() -> None:
 
     status, text = asyncio.run(scenario())
     assert status == 200 and "running" in text
+
+
+def test_postgres_queries_and_connection_string() -> None:
+    from stickers_bot.db import numbered, postgres_dsn
+
+    assert numbered("UPDATE packs SET name = ? WHERE id = ?") == "UPDATE packs SET name = $1 WHERE id = $2"
+    url = "postgresql://u:p@ep-x.eu-central-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
+    assert postgres_dsn(url) == "postgresql://u:p@ep-x.eu-central-1.aws.neon.tech/neondb?sslmode=require"

@@ -17,7 +17,9 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 COPY pyproject.toml README.md ./
 COPY src ./src
-RUN pip install --no-cache-dir --no-deps .
+# a relative DB_PATH (as in .env.example) resolves to /app/data, so the bot must be able to write there
+RUN pip install --no-cache-dir --no-deps . \
+ && mkdir /app/data && chown bot /app/data
 
 USER bot
 VOLUME ["/data"]
