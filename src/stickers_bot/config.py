@@ -17,6 +17,7 @@ class Config:
     bot_token: str
     db_path: Path
     max_parallel_jobs: int
+    port: int | None  # set by hosts like Render that expect a web service to answer on it
 
 
 def load_config() -> Config:
@@ -30,4 +31,5 @@ def load_config() -> Config:
         db_path=db_path,
         # zero would leave the conversion semaphore with no slots and hang every request
         max_parallel_jobs=max(1, int(os.getenv("MAX_PARALLEL_JOBS", "2"))),
+        port=int(os.environ["PORT"]) if os.getenv("PORT") else None,
     )

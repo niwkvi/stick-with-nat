@@ -11,6 +11,7 @@ from aiogram.enums import ChatType, ParseMode
 from aiogram.exceptions import TelegramAPIError, TelegramUnauthorizedError
 from aiogram.fsm.storage.memory import MemoryStorage
 from aiogram.types import BotCommand, LinkPreviewOptions
+from aiohttp import web
 
 from .config import load_config
 from .db import Database
@@ -58,6 +59,20 @@ def build_dispatcher(db: Database, drafts: DraftStore) -> Dispatcher:
     return dp
 
 
+async def serve_health(port: int) -> web.AppRunner:
+    """A one-page web server: some hosts only keep a service that answers HTTP on $PORT."""
+
+    async def page(_: web.Request) -> web.Response:
+        return web.Response(text="stick with nat ♡ running")
+
+    app = web.Application()
+    app.router.add_get("/", page)
+    runner = web.AppRunner(app)
+    await runner.setup()
+    await web.TCPSite(runner, "0.0.0.0", port).start()
+    return runner
+
+
 async def run() -> None:
     logging.basicConfig(level=logging.INFO, format="%(asctime)s %(levelname)s %(name)s: %(message)s")
     config = load_config()
@@ -78,7 +93,12 @@ async def run() -> None:
         await setup_profile(bot)
         # polling and a webhook can't coexist; clear one left over from an earlier deployment
         await bot.delete_webhook()
-        await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        health = await serve_health(config.port) if config.port else None
+        try:
+            await dp.start_polling(bot, allowed_updates=dp.resolve_used_update_types())
+        finally:
+            if health:
+                await health.cleanup()
 
 
 def main() -> None:

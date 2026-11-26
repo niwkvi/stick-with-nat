@@ -216,3 +216,26 @@ def test_draft_numbers_do_not_start_over_after_a_restart() -> None:
 
     reloaded = importlib.reload(drafts)  # what a restart does to the module
     assert reloaded.Draft().id > 1_700_000_000_000  # starts from the clock, not from 1
+
+
+def test_health_page_answers_on_the_given_port() -> None:
+    import socket
+
+    import aiohttp
+
+    from stickers_bot import serve_health
+
+    with socket.socket() as sock:
+        sock.bind(("127.0.0.1", 0))
+        port = sock.getsockname()[1]
+
+    async def scenario() -> tuple[int, str]:
+        runner = await serve_health(port)
+        try:
+            async with aiohttp.ClientSession() as session, session.get(f"http://127.0.0.1:{port}/") as resp:
+                return resp.status, await resp.text()
+        finally:
+            await runner.cleanup()
+
+    status, text = asyncio.run(scenario())
+    assert status == 200 and "running" in text
