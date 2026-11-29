@@ -993,6 +993,24 @@ def test_a_pack_gone_while_picking_offers_the_others(h: Harness) -> None:
     h.run(scenario)
 
 
+def test_only_the_selected_shape_is_marked(h: Harness) -> None:
+    user = new_user()
+
+    def shapes(method: TelegramMethod) -> list[str]:
+        rows = method.reply_markup.inline_keyboard
+        names = ("square", "fit", "original", "circle", "rounded")
+        return [b.text for row in rows for b in row if plain(b.text) in names]
+
+    async def scenario() -> None:
+        await h.feed(message(user, photo=photo()))
+        assert shapes(h.tg.last("SendMessage")) == ["✅ Square", "Fit", "Original", "Circle", "Rounded"]
+        await h.feed(button(h, user, "circle")())
+        after = shapes(h.tg.last("SendMessage"))  # the panel is sent again under the new preview
+        assert after == ["Square", "Fit", "Original", "✅ Circle", "Rounded"]
+
+    h.run(scenario)
+
+
 def test_back_from_emoji_keeps_the_new_pack_name(h: Harness) -> None:
     user = new_user()
 

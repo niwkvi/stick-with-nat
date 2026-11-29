@@ -4,8 +4,9 @@ Copy rules: every message, heading, button and sentence starts with a capital le
 keep theirs (Telegram, GIF, I); button names quoted in a text are written as on the button; no
 trailing period on short lines, paragraphs, captions and notifications (periods may still separate
 sentences inside a paragraph); no punctuation in buttons and headings; every button starts with an
-emoji icon, and a selected option shows ✅ instead of its icon; ♡ is the bot's mark; in prose, emoji
-only when functional; natural humour, never forced. Long instructions, if any, keep normal punctuation.
+emoji icon, except options in a group, where only the selected one is marked, with ✅; ♡ is the
+bot's mark; in prose, emoji only when functional; natural humour, never forced. Long instructions,
+if any, keep normal punctuation.
 """
 
 from __future__ import annotations
@@ -25,7 +26,7 @@ PAGE_SIZE = 8  # packs per page in /packs
 
 QUICK_EMOJI = ["😀", "😂", "🥰", "😎", "😭", "😡", "👍", "❤️", "🔥", "✨", "🤔", "🙏"]
 
-# button icons help the eye find a button; a selected option shows ✅ instead of its icon
+# icons help the eye find a button; in a group of options only the selected one is marked, with ✅
 SHAPE_ICONS = {"crop": "⬛", "fit": "🔲", "original": "🖼", "circle": "⚪", "rounded": "🟦"}
 SHAPE_LABELS = {
     "crop": "Square",
@@ -335,35 +336,32 @@ def back_home_kb() -> InlineKeyboardMarkup:
     return b.as_markup()
 
 
+def choice(label: str, selected: bool) -> str:
+    """A button in a group of options: only the selected one has a mark, so it stands out."""
+    return f"✅ {label}" if selected else label
+
+
 def editor_kb(draft: Draft) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     o = draft.opts
 
-    def button(icon: str, label: str, on: bool, action: str, value: str = "") -> InlineKeyboardButton:
-        text = f"{'✅' if on else icon} {label}"
+    def button(label: str, on: bool, action: str, value: str = "") -> InlineKeyboardButton:
         cb = EditCB(action=action, draft=draft.id, value=value)
-        return InlineKeyboardButton(text=text, callback_data=cb.pack())
+        return InlineKeyboardButton(text=choice(label, on), callback_data=cb.pack())
 
     source_square = bool(draft.result) and draft.result.source_size[0] == draft.result.source_size[1]
     if source_square:
         # fit and original look exactly like square here, so they would only be noise
         active = "crop" if o.shape in ("fit", "original") else o.shape
-        b.row(
-            *[
-                button(SHAPE_ICONS[s], SHAPE_LABELS[s], active == s, "shape", s)
-                for s in ("crop", "circle", "rounded")
-            ]
-        )
+        b.row(*[button(SHAPE_LABELS[s], active == s, "shape", s) for s in ("crop", "circle", "rounded")])
     else:
-        shapes = [
-            button(SHAPE_ICONS[s], label, o.shape == s, "shape", s) for s, label in SHAPE_LABELS.items()
-        ]
+        shapes = [button(label, o.shape == s, "shape", s) for s, label in SHAPE_LABELS.items()]
         b.row(*shapes[:3])
         b.row(*shapes[3:])
     if draft.is_video and draft.result and draft.result.can_speed_up:
         b.row(
-            button("⏱", "First 3 s", not o.speed_up, "timing", "trim"),
-            button("⏩", "Speed up", o.speed_up, "timing", "speed"),
+            button("First 3 s", not o.speed_up, "timing", "trim"),
+            button("Speed up", o.speed_up, "timing", "speed"),
         )
     b.row(
         InlineKeyboardButton(text="✖️ Cancel", callback_data=EditCB(action="cancel", draft=draft.id).pack()),
@@ -449,11 +447,11 @@ def packs_kb(
     if elsewhere:  # tabs only matter once there is something elsewhere
         b.row(
             InlineKeyboardButton(
-                text=("✅ " if tab == "here" else "📦 ") + f"Made here · {made_here}",
+                text=choice(f"Made here · {made_here}", tab == "here"),
                 callback_data=PacksCB(tab="here").pack(),
             ),
             InlineKeyboardButton(
-                text=("✅ " if tab == "else" else "🌍 ") + f"Elsewhere · {elsewhere}",
+                text=choice(f"Elsewhere · {elsewhere}", tab == "else"),
                 callback_data=PacksCB(tab="else").pack(),
             ),
         )
@@ -537,8 +535,7 @@ def pack_kb(pack: Pack, not_square: int = 0) -> InlineKeyboardMarkup:
 def shape_kb(pack: Pack) -> InlineKeyboardMarkup:
     b = InlineKeyboardBuilder()
     for shape, label in SHAPE_LABELS.items():
-        icon = "✅" if shape == pack.shape else SHAPE_ICONS[shape]
-        b.button(text=f"{icon} {label}", callback_data=ShapeCB(pack_id=pack.id, shape=shape))
+        b.button(text=choice(label, shape == pack.shape), callback_data=ShapeCB(pack_id=pack.id, shape=shape))
     b.adjust(3, 2)
     b.row(back_button("pack", pack.id))
     return b.as_markup()
