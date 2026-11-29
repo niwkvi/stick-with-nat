@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+from html import escape
 
 from aiogram import Bot, F, Router
 from aiogram.exceptions import TelegramAPIError, TelegramBadRequest
@@ -28,7 +29,7 @@ router = Router(name="fallback")  # registered last
 @commands.callback_query(~F.message.func(lambda m: isinstance(m, Message)))
 async def on_stale_button(cb: CallbackQuery) -> None:
     # Telegram hides messages older than 48 h from bots, so their buttons can't be edited
-    await cb.answer("this message is too old to use. send /start", show_alert=True)
+    await cb.answer("This message is too old to use. Send /start", show_alert=True)
 
 
 @commands.callback_query(ui.BackCB.filter())
@@ -125,28 +126,31 @@ async def on_menu(
 @router.callback_query()
 async def stale_button(cb: CallbackQuery) -> None:
     # anything no handler took: a choice that expired, or a button from an older version of the bot
-    await cb.answer("this button is out of date. send /start", show_alert=True)
+    await cb.answer("This button is out of date. Send /start", show_alert=True)
 
 
-@router.message(F.text)
-async def fallback_text(message: Message) -> None:
-    await message.answer(ui.FALLBACK, reply_markup=ui.home_kb())
-
-
-async def on_error(event: ErrorEvent, bot: Bot) -> None:
-    """Log unexpected failures and tell the user instead of leaving them waiting."""
-    logger.error("Failed to handle update %s", event.update.update_id, exc_info=event.exception)
-    query = event.update.callback_query
+async def on_error(event: ErrorEvent, bot: Bot, admin_chat_id: int | None = None) -> None:
+    """Log unexpected failures, tell the user instead of leaving them waiting, and the admin if set."""
+    update, exc = event.update, event.exception
+    query = update.callback_query
+    sender = (query or update.message).from_user if (query or update.message) else None
+    user_id = sender.id if sender else None
+    logger.error("Failed to handle update %s from user %s", update.update_id, user_id, exc_info=exc)
     if query:
         with contextlib.suppress(TelegramAPIError):
             await query.answer()
-    message = event.update.message or (query.message if query else None)
+    message = update.message or (query.message if query else None)
     if message:
         with contextlib.suppress(TelegramAPIError):
-            await bot.send_message(message.chat.id, "something went wrong on my side. try again in a moment")
+            await bot.send_message(message.chat.id, "Something went wrong on my side. Try again in a moment")
+    if admin_chat_id:
+        details = escape(f"{type(exc).__name__}: {exc}"[:500])
+        text = f"⚠️ Error for user <code>{user_id}</code>, update {update.update_id}\n<code>{details}</code>"
+        with contextlib.suppress(TelegramAPIError):
+            await bot.send_message(admin_chat_id, text)
 
 
 @router.message()
-async def fallback_other(message: Message) -> None:
-    # voice notes, locations and the like: still say what the bot can do instead of staying silent
+async def fallback(message: Message) -> None:
+    # text, voice notes, locations and the like: say what the bot can do instead of staying silent
     await message.answer(ui.FALLBACK, reply_markup=ui.home_kb())

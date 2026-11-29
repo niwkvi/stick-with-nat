@@ -138,20 +138,24 @@ def aspect_label(w: int, h: int) -> str:
     return f"{r:.2f}:1"
 
 
+TOO_LARGE = "This image is too large. Send a smaller one"
+CANT_OPEN = "I couldn't open this image"
+
+
 def _open_image(data: bytes) -> Image.Image:
     try:
         im = Image.open(io.BytesIO(data))
     except Image.DecompressionBombError as exc:
-        raise ConversionError("this image is too large. send a smaller one") from exc
+        raise ConversionError(TOO_LARGE) from exc
     except (OSError, ValueError) as exc:
-        raise ConversionError("i couldn't open this image") from exc
+        raise ConversionError(CANT_OPEN) from exc
     # checked on the header, before decoding allocates memory
     if im.width * im.height > MAX_PIXELS:
-        raise ConversionError("this image is too large. send a smaller one")
+        raise ConversionError(TOO_LARGE)
     try:
         return ImageOps.exif_transpose(im).convert("RGBA")
     except (OSError, ValueError) as exc:
-        raise ConversionError("i couldn't open this image") from exc
+        raise ConversionError(CANT_OPEN) from exc
 
 
 ALPHA_FLOOR = 8  # alpha at or below this is "nothing there" (lossy WEBP leaves faint noise)
@@ -234,7 +238,7 @@ def animated_source(data: bytes) -> bytes | None:
             if n < 2:
                 return None
             if n * im.width * im.height > MAX_PIXELS:
-                raise ConversionError("this animation is too long or too large. send a shorter one")
+                raise ConversionError("This animation is too long or too large. Send a shorter one")
             if im.format in ("GIF", "PNG"):
                 return data
             frames, durations = [], []
@@ -260,7 +264,7 @@ async def render_cover_video(data: bytes) -> bytes:
         )  # fmt: skip
         if code != 0:
             logger.warning("ffmpeg cover failed with code %s: %s", code, err.strip()[-500:])
-            raise ConversionError("i couldn't make a cover from this picture")
+            raise ConversionError("I couldn't make a cover from this picture")
         return out.read_bytes()
 
 
@@ -274,7 +278,7 @@ def _encode_webp(img: Image.Image) -> bytes:
         img.save(buf, "WEBP", quality=quality, method=6)
         if buf.tell() <= STATIC_LIMIT:
             return buf.getvalue()
-    raise ConversionError("this image is too detailed to fit into 512 kb")
+    raise ConversionError("This image is too detailed to fit into 512 KB")
 
 
 async def _run(*args: str, limit: float = FFMPEG_TIMEOUT) -> tuple[int, str]:
@@ -284,7 +288,7 @@ async def _run(*args: str, limit: float = FFMPEG_TIMEOUT) -> tuple[int, str]:
     try:
         _, err = await asyncio.wait_for(proc.communicate(), limit)
     except TimeoutError:
-        raise ConversionError("the conversion took too long") from None
+        raise ConversionError("The conversion took too long") from None
     finally:
         # also runs on task cancellation, so ffmpeg never outlives its request
         if proc.returncode is None:
@@ -297,7 +301,7 @@ async def probe_video(path: Path) -> MediaInfo:
     _, err = await _run(FFMPEG, "-hide_banner", "-i", str(path))
     m = re.search(r"Video:.*?(\d{2,5})x(\d{2,5})", err)
     if not m:
-        raise ConversionError("i couldn't read this video or gif")
+        raise ConversionError("I couldn't read this video or GIF")
     w, h = int(m.group(1)), int(m.group(2))
     rot = re.search(r"rotation of (-?\d+(?:\.\d+)?)", err) or re.search(r"rotate\s*:\s*(-?\d+)", err)
     if rot and abs(round(float(rot.group(1)))) % 180 == 90:
@@ -409,7 +413,7 @@ async def render_video(data: bytes, opts: EditOptions) -> RenderResult:
             if code != 0:
                 # stderr holds temp paths and ffmpeg internals, so it goes to the log only
                 logger.warning("ffmpeg failed with code %s: %s", code, err.strip()[-500:])
-                raise ConversionError("i couldn't convert this video")
+                raise ConversionError("I couldn't convert this video")
             if out.stat().st_size <= VIDEO_LIMIT:
                 return RenderResult(
                     out.read_bytes(),
@@ -419,4 +423,4 @@ async def render_video(data: bytes, opts: EditOptions) -> RenderResult:
                     duration=(await probe_video(out)).duration or out_dur,
                     source_duration=info.duration,
                 )
-        raise ConversionError("this video won't fit into 256 kb. try a shorter or calmer clip")
+        raise ConversionError("This video won't fit into 256 KB. Try a shorter or calmer clip")

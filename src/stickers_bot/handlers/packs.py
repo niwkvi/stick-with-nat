@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import contextlib
 import itertools
+from collections.abc import Awaitable, Callable
+from dataclasses import asdict
 from html import escape
 
 from aiogram import Bot, F, Router
@@ -16,15 +18,18 @@ from aiogram.types import (
     InputSticker,
     Message,
     Sticker,
+    StickerSet,
 )
 
 from .. import ui
 from ..db import Database, Pack
-from ..drafts import DraftStore
+from ..drafts import DraftStore, Target
 from ..media import ConversionError, EditOptions, looks_square, render_cover, render_cover_video
 from ..service import (
+    MAX_STICKERS,
     copy_pack,
     describe_formats,
+    edit_or_send,
     explain,
     find_sticker,
     is_single_emoji,
@@ -45,6 +50,16 @@ router = Router(name="packs")
 _squaring: set[int] = set()
 # users whose pack is being recreated: copying twice would create two packs
 _copying: set[int] = set()
+
+
+async def pack_for(cb: CallbackQuery, db: Database, pack_id: int) -> Pack | None:
+    """The user's pack, or None after telling them it's gone."""
+    pack = await db.get_pack_by_id(pack_id, cb.from_user.id)
+    if not pack:
+        await cb.answer(ui.PACK_GONE, show_alert=True)
+    return pack
+
+
 _recreate_requests = itertools.count(1)
 
 
@@ -57,10 +72,7 @@ async def start_new_pack(message: Message, state: FSMContext, drafts: DraftStore
     await state.clear()
     drafts.drop(message.chat.id)  # private chats only, so the chat id is the user id
     await state.set_state(Flow.title)
-    if edit:
-        await message.edit_text(ui.ASK_TITLE, reply_markup=ui.back_kb())
-    else:
-        await message.answer(ui.ASK_TITLE, reply_markup=ui.back_kb())
+    await edit_or_send(message, ui.ASK_TITLE, ui.back_kb(), edit)
 
 
 @router.message(Flow.title, F.text)
@@ -68,7 +80,7 @@ async def on_title(message: Message, bot: Bot, state: FSMContext, db: Database, 
     """The title is the only thing asked: "tay" -> link "tay_k3x9q_by_<bot>"."""
     title = message.text.strip()
     if not 1 <= len(title) <= 64:
-        await message.answer("a title needs 1 to 64 characters. try again")
+        await message.answer(ui.TITLE_LIMIT)
         return
     user_id = message.from_user.id
     name = await new_set_name(bot, title)
@@ -95,11 +107,7 @@ async def render_packs(
     items = packs if tab == "here" else outside
     text = ui.packs_text(tab, len(packs), len(outside))
     kb = ui.packs_kb(tab, page, items, len(packs), len(outside))
-    if edit:
-        with contextlib.suppress(TelegramBadRequest):
-            await message.edit_text(text, reply_markup=kb)
-            return
-    await message.answer(text, reply_markup=kb)
+    await edit_or_send(message, text, kb, edit)
 
 
 async def render_pack(message: Message, bot: Bot, db: Database, pack: Pack, edit: bool) -> None:
@@ -107,7 +115,7 @@ async def render_pack(message: Message, bot: Bot, db: Database, pack: Pack, edit
         sticker_set = await bot.get_sticker_set(pack.name)
     except TelegramBadRequest:
         await db.delete_pack(pack.name)
-        await message.answer(f"<b>{escape(pack.title)}</b> no longer exists, so i took it off your list")
+        await message.answer(ui.gone_text(pack.title), reply_markup=ui.my_packs_kb())
         return
     if sticker_set.title != pack.title:
         await db.rename_pack(pack.name, sticker_set.title)
@@ -115,20 +123,14 @@ async def render_pack(message: Message, bot: Bot, db: Database, pack: Pack, edit
     odd = sum(await not_square(bot, sticker_set.stickers))
     text = ui.pack_text(pack, len(sticker_set.stickers), describe_formats(sticker_set), odd)
     kb = ui.pack_kb(pack, odd)
-    if edit:
-        with contextlib.suppress(TelegramBadRequest):
-            await message.edit_text(text, reply_markup=kb)
-            return
-    await message.answer(text, reply_markup=kb)
+    await edit_or_send(message, text, kb, edit)
 
 
 @router.callback_query(ui.PackCB.filter())
 async def on_pack(
     cb: CallbackQuery, callback_data: ui.PackCB, bot: Bot, state: FSMContext, db: Database, drafts: DraftStore
 ) -> None:
-    pack = await db.get_pack_by_id(callback_data.pack_id, cb.from_user.id)
-    if not pack:
-        await cb.answer("this pack isn't in your list anymore", show_alert=True)
+    if not (pack := await pack_for(cb, db, callback_data.pack_id)):
         return
     match callback_data.action:
         case "open":
@@ -143,14 +145,14 @@ async def on_pack(
             await cb.message.answer(ui.adding_text(pack), reply_markup=ui.adding_kb(pack))
         case "done_adding":
             await state.update_data(adding_to=None)
-            await cb.answer("done")
+            await cb.answer("Done")
             with contextlib.suppress(TelegramBadRequest):
                 await cb.message.edit_reply_markup(reply_markup=None)
             await render_pack(cb.message, bot, db, pack, edit=False)
         case "pshape":
             await cb.answer()
             text = (
-                f"<b>shape for new stickers in {escape(pack.title)}</b>\n\nused when you add stickers to it"
+                f"<b>Shape for new stickers in {escape(pack.title)}</b>\n\nUsed when you add stickers to it"
             )
             await cb.message.edit_text(text, reply_markup=ui.shape_kb(pack))
         case "rename":
@@ -158,7 +160,7 @@ async def on_pack(
             await state.update_data(rename_pack_id=pack.id)
             await cb.answer()
             await cb.message.answer(
-                f"send a new title for <b>{escape(pack.title)}</b>, up to 64 characters",
+                f"Send a new title for <b>{escape(pack.title)}</b>, up to 64 characters",
                 reply_markup=ui.back_kb("pack", pack.id),
             )
         case "cover":
@@ -172,12 +174,12 @@ async def on_pack(
             fmt = sticker_format((await bot.get_sticker_set(pack.name)).stickers[0])
             with contextlib.suppress(TelegramBadRequest):  # nothing to reset if no cover was set
                 await bot.set_sticker_set_thumbnail(name=pack.name, user_id=cb.from_user.id, format=fmt)
-            await cb.answer("the first sticker is the cover again")
+            await cb.answer("The first sticker is the cover again")
             await render_pack(cb.message, bot, db, pack, edit=True)
         case "edit":
             await cb.answer()
             await cb.message.answer(
-                f"send me the sticker from <b>{escape(pack.title)}</b> you want to change",
+                f"Send me the sticker from <b>{escape(pack.title)}</b> you want to change",
                 reply_markup=ui.back_kb("pack", pack.id),
             )
         case "relink":
@@ -192,23 +194,23 @@ async def on_pack(
         case "delete":
             await cb.answer()
             await cb.message.edit_text(
-                f"delete <b>{escape(pack.title)}</b> for everyone? there's no undo",
+                f"Delete <b>{escape(pack.title)}</b> for everyone? There's no undo",
                 reply_markup=ui.confirm_delete_pack_kb(pack),
             )
         case "square":
             await cb.answer()
             await cb.message.edit_text(
-                f"make every sticker in <b>{escape(pack.title)}</b> square?\n\n"
-                "<b>crop</b> fills the square, edges may go\n"
-                "<b>pad</b> keeps everything and adds transparent margins\n\n"
-                "each sticker stays in its place, with its emoji",
+                f"Make every sticker in <b>{escape(pack.title)}</b> square?\n\n"
+                "<b>Crop</b> fills the square, edges may go\n"
+                "<b>Pad</b> keeps everything and adds transparent margins\n\n"
+                "Each sticker stays in its place, with its emoji",
                 reply_markup=ui.confirm_square_kb(pack),
             )
         case "square_crop" | "square_fit":
             if pack.id in _squaring:
-                await cb.answer("already on it")
+                await cb.answer("Already on it")
                 return
-            await cb.answer("working on it")
+            await cb.answer("Working on it")
             shape = "crop" if callback_data.action == "square_crop" else "fit"
             await square_whole_pack(cb.message, bot, db, pack, cb.from_user.id, shape, drafts)
         case "delete_yes":
@@ -219,7 +221,7 @@ async def on_pack(
                     await cb.answer(explain(exc)[:200], show_alert=True)
                     return
             await db.delete_pack(pack.name)
-            await cb.answer("deleted")
+            await cb.answer("Deleted")
             await render_packs(cb.message, db, cb.from_user.id, edit=True)
 
 
@@ -243,7 +245,7 @@ async def _square_stickers(
     failed = 0
     for i, (pos, st) in enumerate(todo, 1):
         with contextlib.suppress(TelegramBadRequest):
-            await panel.edit_text(f"squaring… {i} of {len(todo)}")
+            await panel.edit_text(f"Squaring… {i} of {len(todo)}")
         try:
             data = (await bot.download(st.file_id)).read()
             result = await drafts.convert(data, st.is_video, EditOptions(shape=shape))
@@ -261,7 +263,7 @@ async def _square_stickers(
             replaced.append(pos)
         except (TelegramAPIError, ConversionError):
             failed += 1
-    summary = f"squared {len(replaced)} sticker{'s' if len(replaced) != 1 else ''}"
+    summary = f"Squared {len(replaced)} sticker{'s' if len(replaced) != 1 else ''}"
     if failed:
         summary += f", {failed} refused"
     await panel.answer(summary)
@@ -296,7 +298,7 @@ async def start_recreate(
     except TelegramBadRequest as exc:
         await message.answer(explain(exc))
         return
-    stickers = source.stickers[:120]
+    stickers = source.stickers[:MAX_STICKERS]
     odd = sum(await not_square(bot, stickers))
     if not odd:
         await recreate_here(message, bot, db, drafts, user_id, source_name, name, title, shape=None)
@@ -321,7 +323,7 @@ async def on_square_choice(
 ) -> None:
     pending = (await state.get_data()).get("recreate")
     if not pending or pending.get("request") != callback_data.request:
-        await cb.answer("this question is out of date", show_alert=True)
+        await cb.answer("This question is out of date", show_alert=True)
         return
     await cb.answer()
     await state.update_data(recreate=None)
@@ -341,53 +343,82 @@ async def on_square_choice(
     )
 
 
-async def move_to_new_link(message: Message, bot: Bot, db: Database, user_id: int, pack: Pack) -> None:
-    """Telegram can't rename a link: copy the pack to a link made from its title, then drop the old one."""
+async def copy_with_progress(
+    message: Message,
+    bot: Bot,
+    user_id: int,
+    source_name: str,
+    name: str,
+    title: str,
+    verb: str,
+    prepare: Callable[[StickerSet], Awaitable[Callable[[Sticker], Awaitable[bytes | None]]]],
+) -> tuple[StickerSet, Message, int, int] | None:
+    """Copy a pack into `name`, showing progress as "<verb>… n of total".
+
+    `prepare` sees the source pack and returns what copy_pack needs to replace a sticker.
+    Returns the source, the progress message and the copied and refused counts, or None if the
+    copy didn't happen, which the user has already been told.
+    """
     if user_id in _copying:
-        await message.answer("already copying a pack. give it a moment")
-        return
+        await message.answer("Already copying a pack. Give it a moment")
+        return None
     _copying.add(user_id)
     try:
         try:
-            source = await bot.get_sticker_set(pack.name)
+            source = await bot.get_sticker_set(source_name)
         except TelegramBadRequest as exc:
             await message.answer(explain(exc))
-            return
-        total = min(len(source.stickers), 120)
-        status = await message.answer(f"moving… 1 of {total}")
+            return None
+        status = await message.answer(f"{verb}… 1 of {min(len(source.stickers), MAX_STICKERS)}")
 
         async def progress(done: int, total: int) -> None:
             with contextlib.suppress(TelegramBadRequest):
-                await status.edit_text(f"moving… {done} of {total}")
+                await status.edit_text(f"{verb}… {done} of {total}")
 
-        async def as_is(_: Sticker) -> None:
-            return None
-
-        new_name = await new_set_name(bot, pack.title)
+        replacement = await prepare(source)
         try:
-            copied, refused = await copy_pack(bot, user_id, source, new_name, pack.title, progress, as_is)
+            copied, refused = await copy_pack(
+                bot, user_id, source, name, title or source.title, progress, replacement
+            )
         except TelegramAPIError as exc:
-            await status.edit_text(f"{explain(exc)}. nothing was changed, try again")
-            return
+            await status.edit_text(f"{explain(exc)}. Nothing was changed, try again")
+            return None
+        return source, status, copied, refused
     finally:
         _copying.discard(user_id)
 
+
+async def move_to_new_link(message: Message, bot: Bot, db: Database, user_id: int, pack: Pack) -> None:
+    """Telegram can't rename a link: copy the pack to a link made from its title, then drop the old one."""
+
+    async def as_is(_: StickerSet) -> Callable[[Sticker], Awaitable[bytes | None]]:
+        async def keep(_: Sticker) -> None:
+            return None
+
+        return keep
+
+    new_name = await new_set_name(bot, pack.title)
+    done = await copy_with_progress(message, bot, user_id, pack.name, new_name, pack.title, "Moving", as_is)
+    if not done:
+        return
+    _, status, copied, refused = done
+    total = copied + refused
     if refused:
         # deleting now would lose those stickers: keep both and let the user decide
         await db.add_pack(new_name, user_id, pack.title)
         await status.edit_text(
-            f"copied {copied} of {total}, telegram refused {refused}. "
-            "the old pack stays, so nothing is lost. both are in my packs now"
+            f"Copied {copied} of {total}, Telegram refused {refused}. "
+            "The old pack stays, so nothing is lost. Both are in My packs now"
         )
         return
     await db.move_pack(pack.id, new_name)
     old_name, pack.name = pack.name, new_name
     try:
         await bot.delete_sticker_set(old_name)
-        await status.edit_text(f"moved to {pack.link.removeprefix('https://')}. the old link no longer works")
+        await status.edit_text(f"Moved to {pack.link.removeprefix('https://')}. The old link no longer works")
     except TelegramBadRequest as exc:
         await status.edit_text(
-            f"moved to {pack.link.removeprefix('https://')}, but the old pack stays. {explain(exc)}"
+            f"Moved to {pack.link.removeprefix('https://')}, but the old pack stays. {explain(exc)}"
         )
     await render_pack(message, bot, db, pack, edit=False)
 
@@ -404,24 +435,10 @@ async def recreate_here(
     shape: str | None,
 ) -> None:
     """Copy a pack made elsewhere into a new pack this bot can edit, squaring stickers if asked."""
-    if user_id in _copying:
-        await message.answer("already copying a pack. give it a moment")
-        return
-    _copying.add(user_id)
-    try:
-        try:
-            source = await bot.get_sticker_set(source_name)
-        except TelegramBadRequest as exc:
-            await message.answer(explain(exc))
-            return
-        status = await message.answer(f"copying… 1 of {min(len(source.stickers), 120)}")
+    squared = 0
 
-        async def progress(done: int, total: int) -> None:
-            with contextlib.suppress(TelegramBadRequest):
-                await status.edit_text(f"copying… {done} of {total}")
-
-        squared = 0
-        stickers = source.stickers[:120]
+    async def squarer(source: StickerSet) -> Callable[[Sticker], Awaitable[bytes | None]]:
+        stickers = source.stickers[:MAX_STICKERS]
         flags = await not_square(bot, stickers) if shape else [False] * len(stickers)
         odd = {st.file_unique_id for st, flag in zip(stickers, flags, strict=True) if flag}
 
@@ -437,26 +454,23 @@ async def recreate_here(
             squared += 1
             return result.data
 
-        try:
-            copied, refused = await copy_pack(
-                bot, user_id, source, name, title or source.title, progress, squared_version
-            )
-        except TelegramAPIError as exc:
-            await status.edit_text(f"{explain(exc)}. nothing was changed, try again")
-            return
-        pack = await db.add_pack(name, user_id, title or source.title)
-        await db.forget_outside_named(user_id, source_name)
-    finally:
-        _copying.discard(user_id)
+        return squared_version
+
+    done = await copy_with_progress(message, bot, user_id, source_name, name, title, "Copying", squarer)
+    if not done:
+        return
+    source, status, copied, refused = done
+    pack = await db.add_pack(name, user_id, title or source.title)
+    await db.forget_outside_named(user_id, source_name)
 
     summary = f"<b>{escape(pack.title)}</b> is yours now · {copied} sticker{'s' if copied != 1 else ''}"
     if squared:
         summary += f", {squared} made square"
     if refused:
-        summary += f", {refused} telegram wouldn't copy"
-    if len(source.stickers) > 120:
-        summary += "\nthe original has more than 120, so only the first 120 came over"
-    summary += "\n\n<i>each sticker kept its first emoji. keywords don't travel between packs</i>"
+        summary += f", {refused} Telegram wouldn't copy"
+    if len(source.stickers) > MAX_STICKERS:
+        summary += f"\nThe original has more than {MAX_STICKERS}, so only the first {MAX_STICKERS} came over"
+    summary += "\n\n<i>Each sticker kept its first emoji. Keywords don't travel between packs</i>"
     await status.edit_text(summary)
     await render_pack(message, bot, db, pack, edit=False)
 
@@ -477,12 +491,12 @@ async def on_cover(message: Message, bot: Bot, state: FSMContext, db: Database) 
     pack = await db.get_pack_by_id((await state.get_data()).get("cover_pack_id") or 0, message.from_user.id)
     st = message.sticker
     if st and (st.is_video or st.is_animated):
-        await message.answer("a still picture, please. animated covers aren't supported here")
+        await message.answer("A still picture, please. Animated covers aren't supported here")
         return
     file_id = message.photo[-1].file_id if message.photo else st.file_id if st else message.document.file_id
     if not pack:
         await state.set_state(None)
-        await message.answer("i can't find that pack anymore")
+        await message.answer(ui.PACK_GONE, reply_markup=ui.my_packs_kb())
         return
     try:
         picture = (await bot.download(file_id)).read()
@@ -503,14 +517,12 @@ async def on_cover(message: Message, bot: Bot, state: FSMContext, db: Database) 
                 format="video",
                 thumbnail=BufferedInputFile(video, "cover.webm"),
             )
-    except ConversionError as exc:
-        await message.answer(f"{exc}. try another picture", reply_markup=ui.cover_kb(pack))
-        return
-    except TelegramBadRequest as exc:
-        await message.answer(f"{explain(exc)}. try another picture", reply_markup=ui.cover_kb(pack))
+    except (ConversionError, TelegramBadRequest) as exc:
+        reason = explain(exc) if isinstance(exc, TelegramBadRequest) else exc
+        await message.answer(f"{reason}. Try another picture", reply_markup=ui.cover_kb(pack))
         return
     await state.set_state(None)
-    await message.answer("new cover is on")
+    await message.answer("New cover is on")
     await render_pack(message, bot, db, pack, edit=False)
 
 
@@ -518,18 +530,16 @@ async def on_cover(message: Message, bot: Bot, state: FSMContext, db: Database) 
 async def on_cover_not_picture(message: Message, state: FSMContext, db: Database) -> None:
     pack = await db.get_pack_by_id((await state.get_data()).get("cover_pack_id") or 0, message.from_user.id)
     kb = ui.cover_kb(pack) if pack else ui.back_kb("packs")
-    await message.answer("send a picture, please", reply_markup=kb)
+    await message.answer("Send a picture, please", reply_markup=kb)
 
 
 @router.callback_query(ui.ShapeCB.filter(F.shape.in_(ui.SHAPE_LABELS)))
 async def on_pack_shape(cb: CallbackQuery, callback_data: ui.ShapeCB, bot: Bot, db: Database) -> None:
-    pack = await db.get_pack_by_id(callback_data.pack_id, cb.from_user.id)
-    if not pack:
-        await cb.answer("this pack isn't in your list anymore", show_alert=True)
+    if not (pack := await pack_for(cb, db, callback_data.pack_id)):
         return
     await db.set_shape(pack.id, callback_data.shape)
     pack.shape = callback_data.shape
-    await cb.answer(f"new stickers: {ui.SHAPE_LABELS[pack.shape].lower()}")
+    await cb.answer(f"New stickers: {ui.SHAPE_LABELS[pack.shape].lower()}")
     await render_pack(cb.message, bot, db, pack, edit=True)
 
 
@@ -537,13 +547,13 @@ async def on_pack_shape(cb: CallbackQuery, callback_data: ui.ShapeCB, bot: Bot, 
 async def on_rename(message: Message, bot: Bot, state: FSMContext, db: Database) -> None:
     title = message.text.strip()
     if not 1 <= len(title) <= 64:
-        await message.answer("a title needs 1 to 64 characters. try again")
+        await message.answer(ui.TITLE_LIMIT)
         return
     data = await state.get_data()
     pack = await db.get_pack_by_id(data.get("rename_pack_id") or 0, message.from_user.id)
     await state.set_state(None)
     if not pack:
-        await message.answer("i can't find that pack anymore")
+        await message.answer(ui.PACK_GONE, reply_markup=ui.my_packs_kb())
         return
     try:
         await bot.set_sticker_set_title(name=pack.name, title=title)
@@ -552,13 +562,11 @@ async def on_rename(message: Message, bot: Bot, state: FSMContext, db: Database)
         return
     await db.rename_pack(pack.name, title)
     pack.title = title
-    await message.answer("renamed")
+    await message.answer("Renamed")
     await render_pack(message, bot, db, pack, edit=False)
 
 
-async def show_sticker_menu(
-    message: Message, bot: Bot, db: Database, pack: Pack, uid: str, edit: bool
-) -> None:
+async def show_sticker_menu(message: Message, bot: Bot, pack: Pack, uid: str, edit: bool) -> None:
     try:
         sticker_set = await bot.get_sticker_set(pack.name)
     except TelegramBadRequest as exc:
@@ -566,7 +574,7 @@ async def show_sticker_menu(
         return
     found = find_sticker(sticker_set, uid)
     if not found:
-        await message.answer("this sticker isn't in the pack anymore")
+        await message.answer(ui.STICKER_GONE)
         return
     pos, st = found
     ((w, h),) = await visible_sizes(bot, [st])
@@ -588,9 +596,7 @@ async def on_sticker_action(
     db: Database,
     drafts: DraftStore,
 ) -> None:
-    pack = await db.get_pack_by_id(callback_data.pack_id, cb.from_user.id)
-    if not pack:
-        await cb.answer("this pack isn't in your list anymore", show_alert=True)
+    if not (pack := await pack_for(cb, db, callback_data.pack_id)):
         return
     try:
         sticker_set = await bot.get_sticker_set(pack.name)
@@ -599,38 +605,33 @@ async def on_sticker_action(
         return
     found = find_sticker(sticker_set, callback_data.uid)
     if not found:
-        await cb.answer("this sticker isn't in the pack anymore", show_alert=True)
+        await cb.answer(ui.STICKER_GONE, show_alert=True)
         return
     pos, st = found
     last = len(sticker_set.stickers) - 1
+    # the sticker as a target, for both "edit look" and "replace"
+    replacing = Target(pack_id=pack.id, replace=st.file_id, emoji=st.emoji, position=pos)
     action = callback_data.action
 
     try:
         if action in ("first", "prev", "next", "last"):
             new = {"first": 0, "prev": max(0, pos - 1), "next": min(last, pos + 1), "last": last}[action]
             if new == pos:
-                await cb.answer("it's already there")
+                await cb.answer("It's already there")
                 return
             await bot.set_sticker_position_in_set(sticker=st.file_id, position=new)
-            await cb.answer(f"moved to {new + 1}")
-            await show_sticker_menu(cb.message, bot, db, pack, callback_data.uid, edit=True)
+            await cb.answer(f"Moved to {new + 1}")
+            await show_sticker_menu(cb.message, bot, pack, callback_data.uid, edit=True)
         elif action == "studio":
             if st.is_animated:
                 await cb.answer(
-                    "animated stickers are vector, so they're always square already", show_alert=True
+                    "Animated stickers are vector, so they're always square already", show_alert=True
                 )
                 return
             await state.set_state(None)
             await cb.answer()
-            target = {
-                "mode": "replace",
-                "pack_id": pack.id,
-                "old": st.file_id,
-                "emoji": st.emoji,
-                "position": pos,
-            }
             await open_in_studio(
-                bot, cb.message.chat.id, cb.from_user.id, st.file_id, st.is_video, "crop", target, drafts
+                bot, cb.message.chat.id, cb.from_user.id, st.file_id, st.is_video, "crop", replacing, drafts
             )
         elif action == "emoji":
             await state.set_state(Flow.sticker_emoji)
@@ -648,26 +649,18 @@ async def on_sticker_action(
             await send_sticker_file(bot, cb.message.chat.id, st.file_id, sticker_format(st))
         elif action == "replace":
             await state.set_state(None)
-            await state.update_data(
-                next_target={
-                    "mode": "replace",
-                    "pack_id": pack.id,
-                    "old": st.file_id,
-                    "emoji": st.emoji,
-                    "position": pos,
-                }
-            )
+            await state.update_data(next_target=asdict(replacing))
             await cb.answer()
             await cb.message.answer(ui.SEND_REPLACEMENT, reply_markup=ui.back_kb("pack", pack.id))
         elif action == "delete":
             await cb.answer()
             await cb.message.edit_text(
-                f"delete sticker {pos + 1} from <b>{escape(pack.title)}</b>?",
+                f"Delete sticker {pos + 1} from <b>{escape(pack.title)}</b>?",
                 reply_markup=ui.confirm_delete_sticker_kb(pack, callback_data.uid),
             )
         elif action == "delete_yes":
             await bot.delete_sticker_from_set(sticker=st.file_id)
-            await cb.answer("deleted")
+            await cb.answer("Deleted")
             await render_pack(cb.message, bot, db, pack, edit=True)
     except TelegramBadRequest as exc:
         await cb.answer(explain(exc)[:200], show_alert=True)
@@ -688,7 +681,7 @@ async def _apply_sticker_emoji(
     message: Message, bot: Bot, db: Database, located: tuple[Pack, Sticker] | None, emojis: list[str]
 ) -> None:
     if not located:
-        await message.answer("i lost track of that sticker. send it to me again")
+        await message.answer(ui.STICKER_LOST)
         return
     pack, st = located
     try:
@@ -696,8 +689,8 @@ async def _apply_sticker_emoji(
     except TelegramBadRequest as exc:
         await message.answer(explain(exc))
         return
-    await message.answer(f"it answers to {''.join(emojis)} now")
-    await show_sticker_menu(message, bot, db, pack, st.file_unique_id, edit=False)
+    await message.answer(f"It answers to {''.join(emojis)} now")
+    await show_sticker_menu(message, bot, pack, st.file_unique_id, edit=False)
 
 
 @router.callback_query(ui.StickerEmojiCB.filter(F.emoji.func(is_single_emoji)))
@@ -741,13 +734,13 @@ async def on_sticker_keywords(message: Message, bot: Bot, state: FSMContext, db:
     raw = message.text.strip()
     keywords = [] if raw == "-" else [k.strip() for k in raw.split(",") if k.strip()]
     if len(keywords) > 20 or sum(len(k) for k in keywords) > 64:
-        await message.answer("up to 20 keywords and 64 characters in total. try a shorter list")
+        await message.answer("Up to 20 keywords and 64 characters in total. Try a shorter list")
         return
     await state.set_state(None)
     try:
         located = await _sticker_from_state(bot, state, db, message.from_user.id)
         if not located:
-            await message.answer("i lost track of that sticker. send it to me again")
+            await message.answer(ui.STICKER_LOST)
             return
         pack, st = located
         await bot.set_sticker_keywords(sticker=st.file_id, keywords=keywords)
@@ -755,6 +748,6 @@ async def on_sticker_keywords(message: Message, bot: Bot, state: FSMContext, db:
         await message.answer(explain(exc))
         return
     await message.answer(
-        "keywords cleared" if not keywords else f"keywords: <i>{escape(', '.join(keywords))}</i>"
+        "Keywords cleared" if not keywords else f"Keywords: <i>{escape(', '.join(keywords))}</i>"
     )
-    await show_sticker_menu(message, bot, db, pack, st.file_unique_id, edit=False)
+    await show_sticker_menu(message, bot, pack, st.file_unique_id, edit=False)

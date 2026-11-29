@@ -19,7 +19,7 @@ from aiogram.exceptions import (
     TelegramRetryAfter,
     TelegramServerError,
 )
-from aiogram.types import BufferedInputFile, InputSticker, Sticker, StickerSet
+from aiogram.types import BufferedInputFile, InlineKeyboardMarkup, InputSticker, Message, Sticker, StickerSet
 
 from .drafts import Draft
 from .media import (
@@ -37,18 +37,18 @@ RETRY_DELAYS = (1.0, 3.0)  # seconds to wait before retrying after a dropped con
 COPY_EXT = {"static": "webp", "video": "webm", "animated": "tgs"}
 
 ERRORS = {
-    "STICKERS_TOO_MUCH": "this pack is full. telegram stops at 120",
-    "STICKERSET_INVALID": "i can't find this pack. it may have been deleted",
-    "SHORT_NAME_OCCUPIED": "that link just got taken. try once more",
-    "already occupied": "that link just got taken. try once more",
-    "STICKER_VIDEO_LONG": "the video is longer than 3 seconds",
-    "STICKER_FILE_INVALID": "telegram didn't accept the sticker file",
-    "STICKER_EMOJI_INVALID": "telegram doesn't accept that emoji. try another",
-    "STICKER_ID_INVALID": "telegram no longer recognises this sticker. send it again",
-    "file is too big": "that file is over 20 mb, and bots can't download those",
-    "PEER_ID_INVALID": "telegram won't let me make packs for you yet. press /start and try again",
-    "STICKERSET_NOT_MODIFIED": "nothing changed",
-    "not enough rights": "only the pack's owner can do that",
+    "STICKERS_TOO_MUCH": f"This pack is full. Telegram stops at {MAX_STICKERS}",
+    "STICKERSET_INVALID": "I can't find this pack. It may have been deleted",
+    "SHORT_NAME_OCCUPIED": "That link just got taken. Try once more",
+    "Already occupied": "That link just got taken. Try once more",
+    "STICKER_VIDEO_LONG": "The video is longer than 3 seconds",
+    "STICKER_FILE_INVALID": "Telegram didn't accept the sticker file",
+    "STICKER_EMOJI_INVALID": "Telegram doesn't accept that emoji. Try another",
+    "STICKER_ID_INVALID": "Telegram no longer recognises this sticker. Send it again",
+    "File is too big": "That file is over 20 MB, and bots can't download those",
+    "PEER_ID_INVALID": "Telegram won't let me make packs for you yet. Press /start and try again",
+    "STICKERSET_NOT_MODIFIED": "Nothing changed",
+    "Not enough rights": "Only the pack's owner can do that",
 }
 
 
@@ -59,8 +59,8 @@ def explain(exc: Exception) -> str:
         if key.lower() in text.lower():
             return human
     if isinstance(exc, (TelegramNetworkError, TelegramServerError)):
-        return "the connection to telegram dropped"
-    return f"telegram said: {escape(text[:200])}"
+        return "The connection to Telegram dropped"
+    return f"Telegram said: {escape(text[:200])}"
 
 
 def parse_emojis(text: str) -> list[str]:
@@ -176,19 +176,16 @@ async def resilient(call: Callable[[], Awaitable[object]]) -> None:
 
     Retrying is safe for adding stickers: Telegram ignores a sticker that is already in the set.
     """
-    attempts = len(RETRY_DELAYS) + 1
-    for attempt in range(attempts):
+    for attempt in range(len(RETRY_DELAYS) + 1):
         try:
             await call()
             return
-        except TelegramRetryAfter as exc:
-            if attempt == attempts - 1:
+        except (TelegramRetryAfter, TelegramNetworkError, TelegramServerError) as exc:
+            if attempt == len(RETRY_DELAYS):
                 raise
-            await asyncio.sleep(exc.retry_after)
-        except (TelegramNetworkError, TelegramServerError):
-            if attempt == attempts - 1:
-                raise
-            await asyncio.sleep(RETRY_DELAYS[attempt])
+            # flood control says how long to wait; a dropped connection waits a little longer each time
+            wait = exc.retry_after if isinstance(exc, TelegramRetryAfter) else RETRY_DELAYS[attempt]
+            await asyncio.sleep(wait)
 
 
 async def add_existing(bot: Bot, file_id: str, fmt: str, emojis: list[str], call: StickerCall) -> None:
@@ -301,3 +298,15 @@ def describe_formats(sticker_set: StickerSet) -> str:
     still = len(sticker_set.stickers) - video - animated
     parts = [f"{n} {label}" for n, label in ((still, "still"), (video, "video"), (animated, "animated")) if n]
     return f" ({', '.join(parts)})" if parts else ""
+
+
+async def edit_or_send(message: Message, text: str, kb: InlineKeyboardMarkup, edit: bool) -> None:
+    """Show a screen in place of `message` if asked, or as a new message when that one can't be edited."""
+    if edit:
+        try:
+            await message.edit_text(text, reply_markup=kb)
+            return
+        except TelegramBadRequest as exc:
+            if "message is not modified" in str(exc):
+                return  # it already shows exactly this, e.g. the open tab tapped again
+    await message.answer(text, reply_markup=kb)

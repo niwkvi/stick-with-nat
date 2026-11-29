@@ -1,7 +1,7 @@
 [project]
 name = "stickers-bot"
 version = "0.1.0"
-description = "Sticker Studio — Telegram bot that turns photos, GIFs and videos into sticker packs"
+description = "Stick with Nat: a Telegram bot that turns photos, GIFs and videos into stickers and manages sticker packs"
 readme = "README.md"
 authors = [
     { name = "niwkvi", email = "niwkvi@gmail.com" }

@@ -1,7 +1,7 @@
 # systemd unit for a plain VM (Oracle Cloud / Google Cloud e2-micro).
 # Install: sudo cp deploy/stickers-bot.service /etc/systemd/system/ && sudo systemctl enable --now stickers-bot
 [Unit]
-Description=Sticker Studio Telegram bot
+Description=Stick with Nat Telegram bot
 After=network-online.target
 Wants=network-online.target
 

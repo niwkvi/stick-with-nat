@@ -21,6 +21,7 @@ from ..drafts import Draft, DraftStore
 from ..media import looks_square
 from ..service import (
     describe_formats,
+    edit_or_send,
     explain,
     new_set_name,
     not_square,
@@ -42,7 +43,7 @@ async def on_pack_sticker(message: Message, bot: Bot, state: FSMContext, db: Dat
     st = message.sticker
     if not st.set_name:
         await message.answer(
-            "this sticker isn't part of a pack. try one from the pack you want",
+            "This sticker isn't part of a pack. Try one from the pack you want",
             reply_markup=ui.back_kb("packs"),
         )
         return
@@ -58,7 +59,7 @@ async def on_pack_sticker(message: Message, bot: Bot, state: FSMContext, db: Dat
 @router.message(Flow.add_pack)
 async def on_pack_not_sticker(message: Message) -> None:
     await message.answer(
-        "that isn't a sticker. send any sticker from the pack you want to add",
+        "That isn't a sticker. Send any sticker from the pack you want to add",
         reply_markup=ui.back_kb("packs"),
     )
 
@@ -71,11 +72,11 @@ async def on_sticker(message: Message, bot: Bot, state: FSMContext, db: Database
     # a sticker is a new topic: whatever was asked before (title, keywords...) no longer applies
     await state.set_state(None)
     if st.type == "custom_emoji":
-        await message.answer("emoji packs are on the way. for now it's regular stickers only")
+        await message.answer("Emoji packs are on the way. For now it's regular stickers only")
         return
     pack = await db.get_pack(st.set_name, message.from_user.id) if st.set_name else None
     if pack:
-        await show_sticker_menu(message, bot, db, pack, st.file_unique_id, edit=False)
+        await show_sticker_menu(message, bot, pack, st.file_unique_id, edit=False)
         return
 
     foreign = (await state.get_data()).get("foreign") or {}
@@ -88,7 +89,7 @@ async def on_sticker(message: Message, bot: Bot, state: FSMContext, db: Database
     }
     await state.update_data(foreign=foreign)
     ((w, h),) = await visible_sizes(bot, [st])
-    text = f"not one of yours, but it can be\n{ui.size_badge(w, h)}"
+    text = f"Not one of yours, but it can be\n{ui.size_badge(w, h)}"
     kb = ui.foreign_kb(
         st.file_unique_id,
         square=looks_square(w, h),
@@ -109,7 +110,7 @@ async def on_foreign(
 ) -> None:
     info = ((await state.get_data()).get("foreign") or {}).get(callback_data.uid)
     if not info:
-        await cb.answer("send me that sticker again, please", show_alert=True)
+        await cb.answer("Send me that sticker again, please", show_alert=True)
         return
     await cb.answer()
     match callback_data.action:
@@ -138,7 +139,7 @@ async def save_outside(message: Message, bot: Bot, db: Database, user_id: int, s
         await message.answer(explain(exc))
         return
     if sticker_set.sticker_type != "regular":
-        await message.answer("only regular sticker packs for now")
+        await message.answer("Only regular sticker packs for now")
         return
     outside = await db.save_outside(user_id, sticker_set.name, sticker_set.title)
     await render_outside(message, bot, db, outside, user_id, edit=False)
@@ -151,17 +152,13 @@ async def render_outside(
         sticker_set = await bot.get_sticker_set(outside.name)
     except TelegramBadRequest:
         await db.forget_outside(outside.id, user_id)
-        await message.answer(f"<b>{escape(outside.title)}</b> no longer exists, so i took it off your list")
+        await message.answer(ui.gone_text(outside.title), reply_markup=ui.my_packs_kb())
         return
     stickers = sticker_set.stickers
     odd = sum(await not_square(bot, stickers))
     text = ui.outside_text(outside, len(stickers), describe_formats(sticker_set), odd)
     kb = ui.outside_kb(outside)
-    if edit:
-        with contextlib.suppress(TelegramBadRequest):
-            await message.edit_text(text, reply_markup=kb)
-            return
-    await message.answer(text, reply_markup=kb)
+    await edit_or_send(message, text, kb, edit)
 
 
 @router.callback_query(ui.OutsideCB.filter())
@@ -175,7 +172,7 @@ async def on_outside(
 ) -> None:
     outside = await db.get_outside(callback_data.oid, cb.from_user.id)
     if not outside:
-        await cb.answer("this pack isn't in your list anymore", show_alert=True)
+        await cb.answer(ui.PACK_GONE, show_alert=True)
         return
     await cb.answer()
     match callback_data.action:
@@ -192,7 +189,8 @@ async def on_outside(
             await cb.message.edit_text(ui.ASK_TITLE, reply_markup=ui.back_kb("outside", outside.id))
         case "forget":
             await db.forget_outside(outside.id, cb.from_user.id)
-            await cb.message.edit_text(f"forgot <b>{escape(outside.title)}</b>. the pack itself is untouched")
+            text = f"Forgot <b>{escape(outside.title)}</b>. The pack itself is untouched"
+            await cb.message.edit_text(text, reply_markup=ui.my_packs_kb())
 
 
 async def recreate_keeping_name(

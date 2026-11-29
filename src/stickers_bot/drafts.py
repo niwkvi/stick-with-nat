@@ -16,6 +16,20 @@ MAX_DRAFT_BYTES = 300 * 1024 * 1024
 _draft_ids = itertools.count(time.time_ns() // 1_000_000)
 
 
+@dataclass(frozen=True)
+class Target:
+    """Where the finished sticker goes: added to a pack, or in place of one of its stickers."""
+
+    pack_id: int
+    replace: str | None = None  # file_id of the sticker being replaced
+    emoji: str | None = None  # its emoji, kept by the replacement
+    position: int = -1  # its place in the pack
+
+    @property
+    def is_replacement(self) -> bool:
+        return self.replace is not None
+
+
 @dataclass
 class Draft:
     source: bytes = b""
@@ -26,9 +40,7 @@ class Draft:
     copy_file_id: str | None = None
     copy_format: str = "static"
     emoji_hint: str | None = None  # the source sticker's emoji, offered first
-    # {"mode": "add", "pack_id": 1} or
-    # {"mode": "replace", "pack_id": 1, "old": file_id, "emoji": "😀", "position": 3}
-    target: dict | None = None
+    target: Target | None = None
     preview_msg_id: int | None = None
     editor_msg_id: int | None = None
     # the flow is look -> emoji -> pack; the pack step is skipped when it's already known
@@ -55,7 +67,7 @@ class Draft:
 
     @property
     def is_replacement(self) -> bool:
-        return bool(self.target and self.target.get("mode") == "replace")
+        return bool(self.target and self.target.is_replacement)
 
     @property
     def steps(self) -> int:

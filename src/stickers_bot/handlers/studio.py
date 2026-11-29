@@ -16,7 +16,7 @@ from aiogram.types import BufferedInputFile, CallbackQuery, Message, ReplyParame
 
 from .. import ui
 from ..db import Database, Pack
-from ..drafts import Draft, DraftStore
+from ..drafts import Draft, DraftStore, Target
 from ..media import ConversionError, EditOptions, animated_source, has_transparency, single_frame
 from ..service import explain, is_single_emoji, parse_emojis, with_copy_fallback
 from ..states import Flow
@@ -74,28 +74,91 @@ def _pick_source(message: Message) -> tuple[str, int | None, bool, str] | None:
 async def on_media(message: Message, bot: Bot, state: FSMContext, db: Database, drafts: DraftStore) -> None:
     src = _pick_source(message)
     if src is None:
-        await message.answer("i work with photos, images, gifs and videos. this is none of those")
+        await message.answer("I work with photos, images, GIFs and videos. This is none of those")
         return
     file_id, size, is_video, shape = src
     if size and size > MAX_DOWNLOAD:
-        await message.answer("that file is over 20 mb, and telegram doesn't let bots download those")
+        await message.answer("That file is over 20 MB, and Telegram doesn't let bots download those")
         return
 
+    media = {"file_id": file_id, "is_video": is_video, "shape": shape, "source_msg_id": message.message_id}
+    user_id = message.from_user.id
+    waiting = drafts.get(user_id)
+    if waits_for_pack(waiting):
+        # the previous sticker is made and only needs a pack: don't lose it, finish it first
+        held = [*((await state.get_data()).get("held") or []), media]
+        await state.update_data(held=held)
+        packs = await pickable_packs(db, user_id, waiting)
+        kb = ui.pick_pack_kb(packs, waiting.id, held=True)
+        await message.reply(ui.held_text(len(held)), reply_markup=kb)
+        return
+    await open_media(bot, message.chat.id, user_id, state, db, drafts, **media)
+
+
+def waits_for_pack(draft: Draft | None) -> bool:
+    """The sticker is made and has its emoji, only the pack is missing."""
+    return bool(draft and draft.emojis is not None and not draft.target and not draft.lock.locked())
+
+
+async def open_media(
+    bot: Bot,
+    chat_id: int,
+    user_id: int,
+    state: FSMContext,
+    db: Database,
+    drafts: DraftStore,
+    file_id: str,
+    is_video: bool,
+    shape: str,
+    source_msg_id: int,
+) -> bool:
+    """Open sent media in the studio, or straight at the emoji step in adding mode."""
     data = await state.get_data()
-    target = data.get("next_target")
+    target = Target(**data["next_target"]) if data.get("next_target") else None
     adding = None
     if not target and data.get("adding_to"):
-        adding = await db.get_pack_by_id(data["adding_to"], message.from_user.id)
+        adding = await db.get_pack_by_id(data["adding_to"], user_id)
         if adding:  # adding mode: the pack and its shape are known, only the emoji is asked
-            target, shape = {"mode": "add", "pack_id": adding.id}, adding.shape
+            target, shape = Target(pack_id=adding.id), adding.shape
     pack_known = bool(target) or bool((data.get("pending_pack") or {}).get("name"))
     await state.set_state(None)
     opened = await open_in_studio(
-        bot, message.chat.id, message.from_user.id, file_id, is_video, shape, target, drafts, pack_known,
-        adding_title=adding.title if adding else None, source_msg_id=message.message_id, state=state,
+        bot, chat_id, user_id, file_id, is_video, shape, target, drafts, pack_known,
+        adding_title=adding.title if adding else None, source_msg_id=source_msg_id, state=state,
     )  # fmt: skip
     if opened:  # a broken file keeps the target, so the next try still replaces or adds where intended
         await state.update_data(next_target=None)
+    return opened
+
+
+async def open_next_held(
+    bot: Bot, chat_id: int, user_id: int, state: FSMContext, db: Database, drafts: DraftStore
+) -> None:
+    """Open the media that waited behind a sticker without a pack, one at a time."""
+    held = (await state.get_data()).get("held") or []
+    while held:
+        media, held = held[0], held[1:]
+        await state.update_data(held=held)
+        if await open_media(bot, chat_id, user_id, state, db, drafts, **media):
+            return
+
+
+@router.callback_query(ui.HeldCB.filter())
+async def on_drop_waiting(
+    cb: CallbackQuery, callback_data: ui.HeldCB, bot: Bot, state: FSMContext, db: Database, drafts: DraftStore
+) -> None:
+    """Give up the sticker that waited for a pack and go on with the held media."""
+    draft = drafts.get(cb.from_user.id)
+    if not draft or draft.id != callback_data.draft or not waits_for_pack(draft):
+        await cb.answer(ui.EARLIER_STICKER, show_alert=True)
+        return
+    await cb.answer()
+    drafts.drop(cb.from_user.id)
+    await state.set_state(None)
+    await state.update_data(new_from_draft=None)
+    with contextlib.suppress(TelegramBadRequest):
+        await cb.message.edit_text("Dropped the previous sticker")
+    await open_next_held(bot, cb.message.chat.id, cb.from_user.id, state, db, drafts)
 
 
 async def open_in_studio(
@@ -105,7 +168,7 @@ async def open_in_studio(
     file_id: str,
     is_video: bool,
     shape: str,
-    target: dict | None,
+    target: Target | None,
     drafts: DraftStore,
     pack_known: bool = False,
     adding_title: str | None = None,
@@ -175,7 +238,7 @@ async def on_edit(cb: CallbackQuery, callback_data: ui.EditCB, bot: Bot, drafts:
     if not draft or draft.is_copy:
         return
     if draft.lock.locked():
-        await cb.answer("still working on the previous change")
+        await cb.answer("Still working on the previous change")
         return
     async with draft.lock:
         # computed under the lock, so a quick second tap builds on the first one
@@ -194,7 +257,7 @@ async def apply_edit(
         case _:
             new = replace(o, speed_up=callback_data.value == "speed")
     if new == o:
-        await cb.answer("already like that")
+        await cb.answer("Already like that")
         return
     await cb.answer()
     await rerender(cb.message, bot, draft, drafts, new)
@@ -224,7 +287,7 @@ async def on_cancel_draft(
     await safe_delete(bot, cb.message.chat.id, draft.preview_msg_id)
     drafts.drop(cb.from_user.id)
     await state.set_state(None)
-    text = "⏭ skipped. send the next one" if draft.adding_title else "discarded. send something new whenever"
+    text = "⏭ Skipped. Send the next one" if draft.adding_title else "Discarded. Send something new whenever"
     await cb.message.edit_text(text)
     await cb.answer()
 
@@ -253,7 +316,7 @@ async def on_done(
     if not draft:
         return
     if draft.lock.locked():
-        await cb.answer("still working on it")
+        await cb.answer(ui.STILL_WORKING)
         return
     await cb.answer()
     await route_draft(cb.message, cb.from_user.id, bot, state, db, drafts, draft)
@@ -266,7 +329,7 @@ async def route_draft(
     with contextlib.suppress(TelegramBadRequest):
         await panel.edit_reply_markup(reply_markup=None)
     if draft.is_replacement:
-        await finalize(panel, user_id, bot, state, db, drafts, draft, [draft.target.get("emoji") or "🙂"])
+        await finalize(panel, user_id, bot, state, db, drafts, draft, [draft.target.emoji or "🙂"])
         return
     await state.set_state(Flow.emoji)
     kb = ui.emoji_kb(draft.id, draft.emoji_hint, adding=bool(draft.adding_title))
@@ -274,7 +337,10 @@ async def route_draft(
 
 
 async def pickable_packs(db: Database, user_id: int, draft: Draft) -> list[Pack]:
-    return [p for p in await db.list_packs(user_id, kind="regular") if p.id not in draft.excluded_packs]
+    """The packs a sticker can go into; the one used last comes first, the rest keep their order."""
+    packs = [p for p in await db.list_packs(user_id, kind="regular") if p.id not in draft.excluded_packs]
+    last = await db.last_used_pack_id(user_id)
+    return sorted(packs, key=lambda p: p.id != last)
 
 
 async def after_emoji(
@@ -290,7 +356,7 @@ async def after_emoji(
     """Upload if the pack is known, otherwise ask for it (or for a new pack's title if there are none)."""
     draft.emojis = emojis
     data = await state.get_data()
-    if (draft.target and draft.target.get("mode") == "add") or (data.get("pending_pack") or {}).get("name"):
+    if (draft.target and not draft.is_replacement) or (data.get("pending_pack") or {}).get("name"):
         await finalize(msg, user_id, bot, state, db, drafts, draft, emojis)
         return
     await state.set_state(None)
@@ -299,7 +365,7 @@ async def after_emoji(
         await state.update_data(new_from_draft=True)
         await state.set_state(Flow.title)
         await msg.answer(
-            "no packs yet, so this one starts the first\n\n" + ui.ASK_TITLE, reply_markup=ui.back_kb("studio")
+            "No packs yet, so this one starts the first\n\n" + ui.ASK_TITLE, reply_markup=ui.back_kb("studio")
         )
         return
     await msg.answer(ui.pack_step_text(draft), reply_markup=ui.pick_pack_kb(packs, draft.id))
@@ -325,11 +391,12 @@ async def on_pick(
         await cb.message.edit_text(ui.ASK_TITLE, reply_markup=ui.back_kb("studio"))
         return
     pack = await db.get_pack_by_id(callback_data.pack_id, cb.from_user.id)
-    if not pack:
-        await cb.message.edit_text("i can't find that pack anymore")
+    if not pack:  # the sticker is still here: offer the packs that are left
+        packs = await pickable_packs(db, cb.from_user.id, draft)
+        await cb.message.edit_text(ui.PACK_GONE_PICK, reply_markup=ui.pick_pack_kb(packs, draft.id))
         return
-    draft.target = {"mode": "add", "pack_id": pack.id}
-    await cb.message.edit_text(f"into <b>{escape(pack.title)}</b> it goes")
+    draft.target = Target(pack_id=pack.id)
+    await cb.message.edit_text(f"Into <b>{escape(pack.title)}</b> it goes")
     await finalize(cb.message, cb.from_user.id, bot, state, db, drafts, draft, draft.emojis or ["🙂"])
 
 
@@ -361,7 +428,7 @@ async def on_emoji_button(
         await cb.answer(ui.EARLIER_STICKER, show_alert=True)
         return
     await cb.answer(callback_data.emoji)
-    await cb.message.edit_text(f"emoji: {callback_data.emoji}")
+    await cb.message.edit_text(f"Emoji: {callback_data.emoji}")
     await after_emoji(cb.message, cb.from_user.id, bot, state, db, drafts, draft, [callback_data.emoji])
 
 
@@ -392,7 +459,7 @@ async def on_text_with_open_draft(
     """Text while a draft waits: an emoji is taken as its emoji, anything else gets a nudge."""
     draft = drafts.get(message.from_user.id)
     if draft.lock.locked():
-        await message.answer("still working on it")
+        await message.answer(ui.STILL_WORKING)
         return
     emojis = parse_emojis(message.text)
     if not emojis or "".join(emojis) != "".join(message.text.split()) or draft.is_replacement:
@@ -423,19 +490,27 @@ async def finalize(
         return  # a double tap: the first upload is already running
     async with draft.lock:
         started_in = await state.get_state()
-        target = draft.target or {}
-        mode = target.get("mode")
+        target = draft.target
+        mode = None if not target else "replace" if target.is_replacement else "add"
         pending = (await state.get_data()).get("pending_pack") or {}
-        pack = await db.get_pack_by_id(target["pack_id"], user_id) if mode else None
+        pack = await db.get_pack_by_id(target.pack_id, user_id) if target else None
         if mode and not pack:
             await leave_step(state, started_in)
-            await msg.answer("i can't find that pack anymore")
+            if mode == "replace":  # nothing left to replace in
+                drafts.drop(user_id)
+                await msg.answer(ui.PACK_GONE, reply_markup=ui.my_packs_kb())
+                return
+            # the sticker is still here: forget the pack (and adding mode with it) and offer the others
+            await state.update_data(adding_to=None)
+            draft.target, draft.pack_known, draft.adding_title = None, False, None
+            packs = await pickable_packs(db, user_id, draft)
+            await msg.answer(ui.PACK_GONE_PICK, reply_markup=ui.pick_pack_kb(packs, draft.id))
             return
         if not mode and not pending.get("name"):
-            await msg.answer("pick a pack first: tap next again")
+            await msg.answer("Pick a pack first: tap Next again")
             return
 
-        status = await msg.answer("<i>uploading…</i>")
+        status = await msg.answer("<i>Uploading…</i>")
         try:
             if mode == "add":
                 await with_copy_fallback(
@@ -444,17 +519,17 @@ async def finalize(
                     emojis,
                     lambda s: bot.add_sticker_to_set(user_id=user_id, name=pack.name, sticker=s),
                 )
-                verb = "added to"
+                verb = "Added to"
             elif mode == "replace":
                 await with_copy_fallback(
                     bot,
                     draft,
                     emojis,
                     lambda s: bot.replace_sticker_in_set(
-                        user_id=user_id, name=pack.name, old_sticker=target["old"], sticker=s
+                        user_id=user_id, name=pack.name, old_sticker=target.replace, sticker=s
                     ),
                 )
-                verb = "replaced in"
+                verb = "Replaced in"
             else:
                 await with_copy_fallback(
                     bot,
@@ -469,7 +544,7 @@ async def finalize(
                     ),
                 )
                 pack = await db.add_pack(pending["name"], user_id, pending["title"])
-                verb = "created"
+                verb = "Created"
         except TelegramBadRequest as exc:
             await leave_step(state, started_in)
             if mode != "add":
@@ -481,21 +556,24 @@ async def finalize(
             if draft.adding_title:  # the next stickers would fail the same way
                 await state.update_data(adding_to=None)
                 draft.adding_title = None
-            draft.excluded_packs.add(target["pack_id"])
+            draft.excluded_packs.add(target.pack_id)
             draft.target, draft.pack_known = None, False
             others = await pickable_packs(db, user_id, draft)
             await status.edit_text(
-                f"{explain(exc)}. pick another pack", reply_markup=ui.pick_pack_kb(others, draft.id)
+                f"{explain(exc)}. Pick another pack", reply_markup=ui.pick_pack_kb(others, draft.id)
             )
             return
 
+    if mode != "replace":
+        await db.mark_used(pack.id)
     if drafts.get(user_id) is draft:  # the user may have started a new draft meanwhile
         drafts.drop(user_id)
     await leave_step(state, started_in)
     if not mode and ((await state.get_data()).get("pending_pack") or {}).get("name") == pending.get("name"):
         await state.update_data(pending_pack=None, new_from_draft=None)
-    position = target.get("position", -1) if target.get("mode") == "replace" else -1
+    position = target.position if target else -1
     await show_result(bot, msg.chat.id, status, pack, verb, emojis, draft, position)
+    await open_next_held(bot, msg.chat.id, user_id, state, db, drafts)
 
 
 async def show_result(
@@ -522,6 +600,6 @@ async def show_result(
         await bot.send_sticker(chat_id, sticker_set.stickers[position].file_id, reply_parameters=reply)
     text = f"✅ {verb} <b>{escape(pack.title)}</b>, as {''.join(emojis)}"
     if draft.adding_title:
-        await bot.send_message(chat_id, text + ". send the next one", reply_markup=ui.adding_kb(pack))
+        await bot.send_message(chat_id, text + ". Send the next one", reply_markup=ui.adding_kb(pack))
     else:
         await bot.send_message(chat_id, text, reply_markup=ui.added_kb(pack))

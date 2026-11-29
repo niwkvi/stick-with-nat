@@ -421,8 +421,13 @@ def test_unexpected_error_is_reported_to_user(h: Harness, monkeypatch: pytest.Mo
             raise RuntimeError("network down")
 
         monkeypatch.setattr(h.bot, "download", crash)
+        monkeypatch.setitem(h.dp.workflow_data, "admin_chat_id", 4242)
         await h.feed(message(user, photo=photo()))
-        assert "something went wrong" in h.tg.last("SendMessage").text.lower()
+        sent = [c for c in h.tg.calls if type(c).__name__ == "SendMessage"]
+        to_user = [c for c in sent if c.chat_id == user.id][-1]
+        to_admin = [c for c in sent if c.chat_id == 4242][-1]
+        assert "something went wrong" in to_user.text.lower()
+        assert f"<code>{user.id}</code>" in to_admin.text and "RuntimeError: network down" in to_admin.text
 
     h.run(scenario)
 
@@ -782,6 +787,7 @@ def test_studio_walks_through_numbered_steps(h: Harness, monkeypatch: pytest.Mon
         assert "step 2 of 3 · emoji" in h.tg.last("SendMessage").text.lower()
         await h.feed(button(h, user, "😀")())
         assert "step 3 of 3 · pack" in h.tg.last("SendMessage").text.lower()
+        await h.feed(button(h, user, "cats")())
 
         # adding from a pack card already knows the pack, so there are two steps
         pack = (await h.db.list_packs(user.id))[0]
@@ -876,8 +882,9 @@ def test_buttons_under_an_earlier_sticker_do_not_touch_the_new_one(h: Harness) -
         await h.feed(confirm(h, user))
         await h.feed(button(h, user, "😀")())
         old_pick = button(h, user, pack.title)
-        # a second photo starts a new draft; the first one's buttons are still on screen
+        # a second photo waits behind it; dropping the first starts the second, its buttons stay on screen
         await h.feed(message(user, photo=photo()))
+        await h.feed(button(h, user, "drop it and go on")())
         before = h.tg.count("AddStickerToSet")
         await h.feed(old_pick())
         assert h.tg.count("AddStickerToSet") == before
@@ -890,6 +897,98 @@ def test_buttons_under_an_earlier_sticker_do_not_touch_the_new_one(h: Harness) -
         await h.feed(confirm(h, user))
         await h.feed(old_emoji())
         assert h.drafts.get(user.id).emojis is None
+
+    h.run(scenario)
+
+
+def test_media_sent_before_picking_a_pack_waits_its_turn(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        name = await h.make_pack(user, title="cats")
+        before, adds = len(h.tg.sets[name].stickers), h.tg.count("AddStickerToSet")
+        await h.feed(message(user, photo=photo()))
+        await h.feed(confirm(h, user))
+        await h.feed(button(h, user, "😀")())  # the first sticker now only needs a pack
+        first = h.drafts.get(user.id)
+
+        # two more photos arrive before a pack is picked: both wait, the first sticker isn't lost
+        await h.feed(message(user, photo=photo()))
+        assert "still needs a pack" in h.tg.last("SendMessage").text.lower()
+        await h.feed(message(user, photo=photo()))
+        assert "open these 2 right after" in h.tg.last("SendMessage").text.lower()
+        assert h.drafts.get(user.id) is first and h.tg.count("AddStickerToSet") == adds
+
+        # picking the pack under the warning adds the first one and opens the next
+        await h.feed(button(h, user, "cats")())
+        assert h.tg.last("AddStickerToSet").sticker.emoji_list == ["😀"]
+        second = h.drafts.get(user.id)
+        assert second is not first and second.emojis is None
+        assert "step 1 of 3" in h.tg.last("SendMessage").text.lower()
+
+        await h.feed(confirm(h, user))
+        await h.feed(button(h, user, "😎")())
+        await h.feed(button(h, user, "cats")())
+        assert h.tg.last("AddStickerToSet").sticker.emoji_list == ["😎"]
+        third = h.drafts.get(user.id)
+        assert third not in (first, second)  # the last held photo opens in turn
+
+        # dropping a waiting sticker skips it and goes on
+        await h.feed(confirm(h, user))
+        await h.feed(button(h, user, "🔥")())
+        await h.feed(message(user, photo=photo()))
+        await h.feed(button(h, user, "drop it and go on")())
+        assert h.tg.count("AddStickerToSet") == adds + 2
+        assert h.drafts.get(user.id) is not third
+        assert len(h.tg.sets[name].stickers) == before + 2
+
+    h.run(scenario)
+
+
+def test_the_pack_used_last_comes_first(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        await h.make_pack(user, title="older")
+        await h.make_pack(user, title="newer")
+
+        async def packs_offered() -> list[str]:
+            await h.feed(message(user, photo=photo()))
+            await h.feed(confirm(h, user))
+            await h.feed(button(h, user, "😀")())
+            return [label for label in labels(h.tg.last("SendMessage")) if label in ("older", "newer")]
+
+        assert await packs_offered() == ["newer", "older"]
+        await h.feed(button(h, user, "older")())
+        assert await packs_offered() == ["older", "newer"]  # the one just used comes first
+        await h.feed(button(h, user, "older")())
+        assert await packs_offered() == ["older", "newer"]  # and stays first while it's the latest
+        await h.feed(button(h, user, "newer")())
+        assert await packs_offered() == ["newer", "older"]
+        await h.feed(button(h, user, "newer")())
+
+    h.run(scenario)
+
+
+def test_a_pack_gone_while_picking_offers_the_others(h: Harness) -> None:
+    user = new_user()
+
+    async def scenario() -> None:
+        await h.make_pack(user, title="stays")
+        gone = await h.make_pack(user, title="goes")
+        await h.feed(message(user, photo=photo()))
+        await h.feed(confirm(h, user))
+        await h.feed(button(h, user, "😀")())
+        tap_gone = button(h, user, "goes")
+        await h.db.delete_pack(gone)  # e.g. deleted from another device meanwhile
+
+        adds = h.tg.count("AddStickerToSet")
+        await h.feed(tap_gone())
+        offer = h.tg.last("EditMessageText")
+        assert "pick another one" in offer.text.lower()
+        assert "stays" in labels(offer) and "goes" not in labels(offer)  # the sticker isn't lost
+        await h.feed(button(h, user, "stays")())
+        assert h.tg.count("AddStickerToSet") == adds + 1
 
     h.run(scenario)
 

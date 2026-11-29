@@ -222,20 +222,23 @@ def test_health_page_answers_on_the_given_port() -> None:
     import socket
 
     import aiohttp
+    from aiogram import Bot, Dispatcher
 
-    from stickers_bot import serve_health
+    from stickers_bot import serve, web_app
 
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
 
     async def scenario() -> tuple[int, str]:
-        runner = await serve_health(port)
-        try:
-            async with aiohttp.ClientSession() as session, session.get(f"http://127.0.0.1:{port}/") as resp:
-                return resp.status, await resp.text()
-        finally:
-            await runner.cleanup()
+        async with Bot("123456:TEST-token") as bot:
+            runner = await serve(port, web_app(Dispatcher(), bot))
+            try:
+                url = f"http://127.0.0.1:{port}/"
+                async with aiohttp.ClientSession() as session, session.get(url) as resp:
+                    return resp.status, await resp.text()
+            finally:
+                await runner.cleanup()
 
     status, text = asyncio.run(scenario())
     assert status == 200 and "running" in text
@@ -247,3 +250,62 @@ def test_postgres_queries_and_connection_string() -> None:
     assert numbered("UPDATE packs SET name = ? WHERE id = ?") == "UPDATE packs SET name = $1 WHERE id = $2"
     url = "postgresql://u:p@ep-x.eu-central-1.aws.neon.tech/neondb?sslmode=require&channel_binding=require"
     assert postgres_dsn(url) == "postgresql://u:p@ep-x.eu-central-1.aws.neon.tech/neondb?sslmode=require"
+
+
+def test_edit_or_send_never_duplicates_a_screen() -> None:
+    from aiogram.exceptions import TelegramBadRequest
+    from aiogram.methods import EditMessageText
+
+    from stickers_bot.service import edit_or_send
+
+    class FakeMessage:
+        def __init__(self, error: str | None) -> None:
+            self.error, self.edited, self.sent = error, 0, 0
+
+        async def edit_text(self, *_: object, **__: object) -> None:
+            if self.error:
+                raise TelegramBadRequest(EditMessageText(text="x"), self.error)
+            self.edited += 1
+
+        async def answer(self, *_: object, **__: object) -> None:
+            self.sent += 1
+
+    def show(error: str | None, edit: bool = True) -> FakeMessage:
+        message = FakeMessage(error)
+        asyncio.run(edit_or_send(message, "text", None, edit))  # type: ignore[arg-type]
+        return message
+
+    assert (show(None).edited, show(None).sent) == (1, 0)
+    same = show("Bad Request: message is not modified: specified new message content is the same")
+    assert (same.edited, same.sent) == (0, 0)  # already on screen: nothing new
+    gone = show("Bad Request: message can't be edited")
+    assert gone.sent == 1  # too old to edit: show it as a new message
+    assert show(None, edit=False).sent == 1
+
+
+def test_an_old_sqlite_database_gets_the_new_columns(tmp_path) -> None:
+    import sqlite3
+
+    from stickers_bot.db import Database
+
+    path = tmp_path / "old.db"
+    con = sqlite3.connect(path)
+    con.executescript(
+        "CREATE TABLE packs (id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL UNIQUE, "
+        "user_id INTEGER NOT NULL, title TEXT NOT NULL, kind TEXT NOT NULL DEFAULT 'regular', "
+        "created_at TEXT NOT NULL DEFAULT CURRENT_TIMESTAMP);"
+        "INSERT INTO packs (name, user_id, title) VALUES ('cats_by_bot', 7, 'Cats');"
+    )
+    con.close()
+
+    async def scenario() -> None:
+        db = Database(path)
+        await db.init()
+        pack = await db.get_pack("cats_by_bot", 7)
+        assert pack is not None and pack.shape == "crop"  # the pack survives, with the default shape
+        assert await db.last_used_pack_id(7) is None
+        await db.mark_used(pack.id)
+        assert await db.last_used_pack_id(7) == pack.id
+        await db.close()
+
+    asyncio.run(scenario())
