@@ -470,7 +470,7 @@ async def recreate_here(
         summary += f", {refused} Telegram wouldn't copy"
     if len(source.stickers) > MAX_STICKERS:
         summary += f"\nThe original has more than {MAX_STICKERS}, so only the first {MAX_STICKERS} came over"
-    summary += "\n\n<i>Each sticker kept its first emoji. Keywords don't travel between packs</i>"
+    summary += "\n\nEach sticker kept its first emoji. Keywords don't travel between packs"
     await status.edit_text(summary)
     await render_pack(message, bot, db, pack, edit=False)
 
@@ -747,7 +747,5 @@ async def on_sticker_keywords(message: Message, bot: Bot, state: FSMContext, db:
     except TelegramBadRequest as exc:
         await message.answer(explain(exc))
         return
-    await message.answer(
-        "Keywords cleared" if not keywords else f"Keywords: <i>{escape(', '.join(keywords))}</i>"
-    )
+    await message.answer("Keywords cleared" if not keywords else f"Keywords: {escape(', '.join(keywords))}")
     await show_sticker_menu(message, bot, pack, st.file_unique_id, edit=False)

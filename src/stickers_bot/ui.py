@@ -4,8 +4,8 @@ Copy rules: every message, heading, button and sentence starts with a capital le
 keep theirs (Telegram, GIF, I); button names quoted in a text are written as on the button; no
 trailing period on short lines, paragraphs, captions and notifications (periods may still separate
 sentences inside a paragraph); no punctuation in buttons and headings; every button starts with an
-emoji icon, except options in a group, where only the selected one is marked, with ✅; ♡ is the
-bot's mark; in prose, emoji only when functional; natural humour, never forced. Long instructions,
+emoji icon, except options in a group, where only the selected one is marked, with ✅; no italics;
+in prose, emoji only when functional; natural humour, never forced. Long instructions,
 if any, keep normal punctuation.
 """
 
@@ -125,7 +125,7 @@ def size_badge(w: int, h: int) -> str:
 
 
 WELCOME = (
-    "♡ <b>Stick with Nat</b>\n\n"
+    "<b>Stick with Nat</b>\n\n"
     "Send a photo, GIF or video and turn it into a sticker\n\n"
     "Make something worth sticking around for"
 )
@@ -133,12 +133,12 @@ WELCOME = (
 HELP = (
     "<b>How it works</b>\n\n"
     "<b>Make a sticker</b>\n"
-    "Send a photo, GIF or video. Pick a look, tap <i>Next</i>, then choose an emoji and a pack\n\n"
+    "Send a photo, GIF or video. Pick a look, tap Next, then choose an emoji and a pack\n\n"
     "<b>Edit a sticker</b>\n"
     "Send it to me and pick what to change\n\n"
     "<b>Packs from elsewhere</b>\n"
-    "In <i>My packs</i>, tap <i>Add existing pack</i> and send any sticker from it. "
-    "Then <i>Recreate here</i> to edit it\n\n"
+    "In My packs, tap Add existing pack and send any sticker from it. "
+    "Then Recreate here to edit it\n\n"
     "<b>Limits</b>\n"
     f"512 px · videos up to 3 s · {MAX_STICKERS} stickers per pack"
 )
@@ -148,12 +148,12 @@ ASK_EMOJI = "Which emoji should it answer to? Tap one or send your own, up to 20
 ASK_PACK_STICKER = (
     "<b>Add existing pack</b>\n\n"
     "Send me any sticker from the pack you want to add\n\n"
-    "<i>I can't see your packs on my own, Telegram keeps that private</i>"
+    "I can't see your packs on my own, Telegram keeps that private"
 )
 ASK_KEYWORDS = (
     "<b>Keywords</b>\n\n"
     "They help people find the sticker in search. Up to 20 words, separated by commas, "
-    "64 characters in total. For example <i>cat, monday, no</i>\n"
+    "64 characters in total. For example cat, monday, no\n"
     "Send <code>-</code> to clear them"
 )
 ASK_COVER = "<b>Cover</b>\n\nSend a picture for the pack cover. It doesn't have to be one of its stickers"
@@ -162,7 +162,7 @@ ASK_COVER = "<b>Cover</b>\n\nSend a picture for the pack cover. It doesn't have 
 SEND_FIRST = "<b>{title}</b> is almost real\n\nSend the first photo, GIF or video"
 SEND_REPLACEMENT = "Send the replacement. It will take this sticker's place, emoji included"
 CANCELLED = "Never mind, then. Send something whenever"
-PROCESSING = "<i>Working on it…</i>"
+PROCESSING = "Working on it…"
 EXPIRED = "This draft has expired. Send the media again"
 LOOK_HINT = "Tap Next to keep going, or Cancel"
 LOOK_HINT_REPLACE = "Tap Replace sticker to keep going, or Cancel"
@@ -199,7 +199,7 @@ def editor_text(draft: Draft) -> str:
         if sw != sh:  # worth knowing only when the original wasn't square
             lines.append(f"From {sw}×{sh} ({aspect_label(sw, sh)})")
     if draft.is_replacement:
-        lines += ["", "<i>This will replace the selected sticker</i>"]
+        lines += ["", "This will replace the selected sticker"]
     return "\n".join(lines)
 
 
@@ -232,7 +232,7 @@ def pack_text(pack: Pack, count: int, kinds: str, not_square: int) -> str:
         f"{count} of {MAX_STICKERS} stickers{kinds}\n"
         f"{square_summary(count, not_square)}\n"
         f"New stickers: {SHAPE_LABELS[pack.shape].lower()}\n\n"
-        "<i>Send me any sticker from it to edit that one</i>"
+        "Send me any sticker from it to edit that one"
     )
 
 
@@ -240,10 +240,10 @@ def packs_text(tab: str, made_here: int, elsewhere: int) -> str:
     if not made_here and not elsewhere:
         return "<b>No packs yet</b>\n\nStart a new one, or add a pack you already have"
     if tab == "else":
-        return "<b>Your packs</b>\n\n<i>Made outside this bot. Open one to recreate it here</i>"
+        return "<b>Your packs</b>\n\nMade outside this bot. Open one to recreate it here"
     if not made_here:
         return "<b>Your packs</b>\n\nNothing made here yet"
-    return "<b>Your packs</b>\n\n<i>Made a pack somewhere else? Tap Add existing pack</i>"
+    return "<b>Your packs</b>\n\nMade a pack somewhere else? Tap Add existing pack"
 
 
 def outside_text(pack: OutsidePack, count: int, kinds: str, not_square: int) -> str:
@@ -252,9 +252,9 @@ def outside_text(pack: OutsidePack, count: int, kinds: str, not_square: int) -> 
         f'<a href="{pack.link}">{pack.link.removeprefix("https://")}</a>\n'
         f"{count} stickers{kinds}\n"
         f"{square_summary(count, not_square)}\n\n"
-        "<i>Made outside this bot, so I can only look. Recreate it here to edit it"
+        "Made outside this bot, so I can only look. Recreate it here to edit it"
         + (" or make it square" if not_square else "")
-        + "</i>"
+        + ""
     )
 
 
@@ -272,7 +272,7 @@ def relink_text(pack: Pack, word: str, bot: str) -> str:
         f"Telegram can't change a link, so the stickers move to a new pack at "
         f"t.me/addstickers/<b>{word}</b>_xxxxx_by_{bot}, and the old one is deleted. "
         "Anyone who added the old link will need the new one\n\n"
-        "<i>Each sticker keeps its first emoji. Keywords and a custom cover don't move</i>"
+        "Each sticker keeps its first emoji. Keywords and a custom cover don't move"
     )
 
 

@@ -510,7 +510,7 @@ async def finalize(
             await msg.answer("Pick a pack first: tap Next again")
             return
 
-        status = await msg.answer("<i>Uploading…</i>")
+        status = await msg.answer("Uploading…")
         try:
             if mode == "add":
                 await with_copy_fallback(

@@ -69,7 +69,7 @@ def web_app(dp: Dispatcher, bot: Bot) -> web.Application:
     """The webhook, and a status page on / for uptime monitors."""
 
     async def page(_: web.Request) -> web.Response:
-        return web.Response(text="Stick with Nat ♡ running")
+        return web.Response(text="Stick with Nat running")
 
     app = web.Application()
     app.router.add_get("/", page)
