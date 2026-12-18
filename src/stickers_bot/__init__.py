@@ -27,9 +27,9 @@ COMMANDS = [
     BotCommand(command="help", description="How it works"),
     BotCommand(command="cancel", description="Never mind"),
 ]
-# shown in an empty chat with the bot
-DESCRIPTION = "Turn photos, GIFs and videos into stickers. Square, fit or round"
 SHORT_DESCRIPTION = "Photos, GIFs and videos, turned into stickers"
+# shown in an empty chat with the bot: the same line as the bio
+DESCRIPTION = SHORT_DESCRIPTION
 
 
 async def setup_profile(bot: Bot) -> None:
