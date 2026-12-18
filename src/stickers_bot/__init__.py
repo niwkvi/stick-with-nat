@@ -27,13 +27,8 @@ COMMANDS = [
     BotCommand(command="help", description="How it works"),
     BotCommand(command="cancel", description="Never mind"),
 ]
-# shown under the description picture (set in @BotFather), which already carries the name and tagline
-DESCRIPTION = "\n\n".join(
-    (
-        "Square, fit or round. Create, edit and organise your packs",
-        "Some things are better said with stickers",
-    )
-)
+# shown in an empty chat with the bot
+DESCRIPTION = "Turn photos, GIFs and videos into stickers. Square, fit or round"
 SHORT_DESCRIPTION = "Photos, GIFs and videos, turned into stickers"
 
 
