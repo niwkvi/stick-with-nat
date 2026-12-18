@@ -2,6 +2,8 @@
 
 A Telegram bot that turns photos, GIFs and videos into stickers and manages sticker packs.
 
+In Telegram: [@stick_with_nat_bot](https://t.me/stick_with_nat_bot)
+
 Built with aiogram, Pillow and ffmpeg.
 
 ## Features
