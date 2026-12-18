@@ -4,7 +4,7 @@ version = "0.1.0"
 description = "Stick with Nat: a Telegram bot that turns photos, GIFs and videos into stickers and manages sticker packs"
 readme = "README.md"
 authors = [
-    { name = "niwkvi", email = "niwkvi@gmail.com" }
+    { name = "niwkvi" }
 ]
 requires-python = ">=3.11"
 dependencies = [
